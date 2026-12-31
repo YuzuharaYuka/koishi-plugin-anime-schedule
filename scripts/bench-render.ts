@@ -90,7 +90,7 @@ async function main(): Promise<void> {
   for (const [label, build] of builds) {
     const payload = toRenderPayload(await build(), messages)
     // 预热：字体、封面、JPEG 编码器与 Canvas 原生库的首次调用不参与采样
-    await renderer.render(payload)
+    await renderer.render(payload, false)
 
     let wall = 0
     let cpu = 0
@@ -101,7 +101,7 @@ async function main(): Promise<void> {
       const rssBefore = process.memoryUsage().rss
       const cpuBefore = process.cpuUsage()
       const wallBefore = performance.now()
-      const sampled = await samplePeakRss(() => renderer.render(payload))
+      const sampled = await samplePeakRss(() => renderer.render(payload, false))
       wall += performance.now() - wallBefore
       const used = process.cpuUsage(cpuBefore)
       cpu += (used.user + used.system) / 1000

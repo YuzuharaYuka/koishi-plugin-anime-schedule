@@ -92,6 +92,10 @@ async function decodeToCanvas(buffer: Buffer, maxEdge: number): Promise<Canvas |
   if (!loaded) return null
 
   if (!image.width || !image.height) return null
+  return fitCover(image, maxEdge)
+}
+
+function fitCover(image: Image | Canvas, maxEdge: number): Canvas {
   // 一次性缩到配置的最大边长以内：高分辨率原图留在内存里既占地方，绘制时还要再缩放一遍
   const ratio = Math.min(1, maxEdge / Math.max(image.width, image.height))
   const width = Math.max(1, Math.round(image.width * ratio))
@@ -121,7 +125,9 @@ async function waitForLoad(image: Image): Promise<boolean> {
   }
 }
 
-/** 封面加载器：内存 → 磁盘 → 网络三级缓存 + 并发下载，同一张封面一次推送只下载一次 */
+type Loaded = { canvas: Canvas | null; source: 'memory' | 'disk' | 'network' | 'failed' }
+
+/** 封面加载器：内存 → 磁盘 → 网络三级缓存，同一地址合并并发请求。 */
 export class CoverStore {
   /**
    * 内存缓存。值只能是解码成功的画布——下载或解码失败的结果**不入缓存**，
@@ -130,7 +136,10 @@ export class CoverStore {
   private readonly memory = new Map<string, Canvas>()
   /** `memory` 中画布占用的字节数，用于淘汰 */
   private memoryBytes = 0
-  private readonly inflight = new Map<string, Promise<Canvas | null>>()
+  private readonly inflight = new Map<string, Promise<Loaded>>()
+  private readonly requestedEdges = new Map<string, number>()
+  private readonly failedUntil = new Map<string, number>()
+  private readonly resolutions = new WeakMap<Canvas, number>()
   private readonly cacheRoot: string
   private readonly versionPath: string
   private cacheReady = false
@@ -159,7 +168,7 @@ export class CoverStore {
    * 批量加载，返回「URL → 画布」，取不到的为 null。
    * `limit` 为 0 表示不限制（与「不加载」含义相反），故早退判断只看 `items` 是否为空。
    */
-  async load(items: CoverRequest[], limit: number): Promise<Map<string, Canvas | null>> {
+  async load(items: CoverRequest[], limit: number, edge = this.maxEdge, budgetMs = COVER_TOTAL_BUDGET_MS): Promise<Map<string, Canvas | null>> {
     const result = new Map<string, Canvas | null>()
     if (!items.length) return result
     const capped = limit > 0
@@ -174,56 +183,65 @@ export class CoverStore {
     if (!urls.length) return result
 
     const started = Date.now()
-    let downloaded = 0
-    let fromDisk = 0
-    let fromMemory = 0
-    const entries = await mapLimit(urls, this.concurrency, async (url) => {
-      // 内存命中多半来自「取详情时的预热」；磁盘命中说明缓存生效；两者都不是才是真下载。
-      // 三个数分开统计，才能从日志判断预热有没有起作用。
-      const hadMemory = this.memory.has(url)
-      const canvas = await this.loadOne(url)
-      if (canvas) {
-        if (hadMemory) fromMemory++
-        else if (await this.isOnDisk(url)) fromDisk++
-        else downloaded++
-      }
-      return { url, canvas }
+    const counts = { memory: 0, disk: 0, network: 0, failed: 0 }
+    const target = Math.min(this.maxEdge, Math.ceil(edge))
+    // 先取现成的封面，慢图床不能阻止已命中的封面参与绘制。
+    urls.sort((a, b) => Number(this.memory.has(b)) - Number(this.memory.has(a)))
+    let closed = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const work = mapLimit(urls, this.concurrency, async url => {
+      if (closed || Date.now() - started >= budgetMs) return
+      const { canvas, source } = await this.loadOne(url, target)
+      if (closed) return
+      counts[source]++
+      result.set(url, canvas)
     })
-    for (const entry of entries) result.set(entry.url, entry.canvas)
-    const ok = entries.filter((entry) => entry.canvas).length
-    // 一行统计：有失败时升到 info（封面缺失会在图上显示为占位块，需要能被看见），
-    // 全部命中时只是调试细节
-    const detail = `预热命中 ${fromMemory} / 磁盘命中 ${fromDisk} / 新下载 ${downloaded} / 失败 ${urls.length - ok}`
-    const elapsed = Date.now() - started
-    if (ok < urls.length) {
-      this.logger.info('[render] 封面 %d/%d 张可用（%s，%dms）', ok, urls.length, detail, elapsed)
-    } else {
-      this.logger.debug('[render] 封面 %d/%d 张就绪（%s，%dms）', ok, urls.length, detail, elapsed)
+    try {
+      await Promise.race([work, new Promise<void>(resolve => { timer = setTimeout(resolve, budgetMs) })])
+    } finally {
+      closed = true
+      if (timer) clearTimeout(timer)
     }
+    const ok = counts.memory + counts.disk + counts.network
+    const level = ok < urls.length ? 'info' : 'debug'
+    this.logger[level]('[render] 封面共 %d 张，缺失 %d，内存 %d，磁盘 %d，下载 %d，%dms',
+      urls.length, urls.length - ok, counts.memory, counts.disk, counts.network, Date.now() - started)
     return result
   }
 
-  /** 单个封面：内存缓存 → 磁盘缓存 → 网络 */
-  private loadOne(url: string): Promise<Canvas | null> {
+  /** 磁盘保留配置尺寸，内存按版面缩小。大图能复用给小图，反向则需要重新取图。 */
+  private async loadOne(url: string, edge: number): Promise<Loaded> {
     const cached = this.memory.get(url)
-    if (cached) {
-      // 命中即视为「刚用过」：移到 Map 末尾，淘汰时从最早插入的那端开始
+    if (cached && (this.resolutions.get(cached) ?? 0) >= edge) {
       this.memory.delete(url)
       this.memory.set(url, cached)
-      return Promise.resolve(cached)
+      return { canvas: cached, source: 'memory' }
+    }
+    if ((this.failedUntil.get(url) ?? 0) > Date.now()) return { canvas: cached ?? null, source: cached ? 'memory' : 'failed' }
+    this.failedUntil.delete(url)
+    // 详情和周表同时取同一封面时，按两者中较大的目标尺寸解码。
+    this.requestedEdges.set(url, Math.max(edge, this.requestedEdges.get(url) ?? 0))
+    const running = this.inflight.get(url)
+    if (running) {
+      const loaded = await running
+      if (!loaded.canvas || (this.resolutions.get(loaded.canvas) ?? 0) >= edge) return loaded
+      return this.loadOne(url, edge)
     }
 
-    const running = this.inflight.get(url)
-    if (running) return running
-
-    const task = this.fetchAndDecode(url)
-      .then((canvas) => {
-        if (canvas) this.remember(url, canvas)
-        return canvas
-      })
-      .finally(() => {
-        this.inflight.delete(url)
-      })
+    const task = this.fetchAndDecode(url, edge).then(loaded => {
+      if (loaded.canvas) {
+        this.resolutions.set(loaded.canvas, loaded.source === 'network' ? this.requestedEdges.get(url)! : edge)
+        this.remember(url, loaded.canvas)
+      } else {
+        if (this.failedUntil.size >= 1024) this.failedUntil.delete(this.failedUntil.keys().next().value!)
+        this.failedUntil.set(url, Date.now() + 30000)
+        if (cached) return { canvas: cached, source: 'memory' as const }
+      }
+      return loaded
+    }).finally(() => {
+      this.requestedEdges.delete(url)
+      this.inflight.delete(url)
+    })
     this.inflight.set(url, task)
     return task
   }
@@ -249,11 +267,11 @@ export class CoverStore {
     }
   }
 
-  private async fetchAndDecode(url: string): Promise<Canvas | null> {
+  private async fetchAndDecode(url: string, edge: number): Promise<Loaded> {
     const cachedFile = await this.readDiskCache(url)
     if (cachedFile) {
-      const canvas = await decodeToCanvas(cachedFile, this.maxEdge)
-      if (canvas) return canvas
+      const canvas = await decodeToCanvas(cachedFile, edge)
+      if (canvas) return { canvas, source: 'disk' }
       // 磁盘上的文件损坏时删掉，重新下载
       await fs.rm(this.filePath(url), { force: true }).catch(() => undefined)
     }
@@ -275,12 +293,14 @@ export class CoverStore {
         continue
       }
       // 一律按原始地址落盘缩略图，下次直接用缓存，不再重试备用地址
-      void this.writeThumbnail(url, canvas)
+      if (this.enabled) void this.writeThumbnail(url, canvas)
       if (candidate !== url) this.logger.debug('[render] 封面改用备用地址成功: %s', sanitizeUrl(candidate))
-      return canvas
+      const target = this.requestedEdges.get(url) ?? edge
+      const fitted = Math.max(canvas.width, canvas.height) > target ? fitCover(canvas, target) : canvas
+      return { canvas: fitted, source: 'network' }
     }
     this.logger.debug('[render] 封面全部候选地址都失败: %s', sanitizeUrl(url))
-    return null
+    return { canvas: null, source: 'failed' }
   }
 
   private async download(url: string, timeout = COVER_TIMEOUT_MS): Promise<Buffer | null> {
@@ -336,17 +356,6 @@ export class CoverStore {
     // 键里带上版本与边长：不同清晰度不共享缓存，切换配置后不会误读旧缩略图
     const hash = createHash('sha1').update(`v${COVER_CACHE_VERSION}|${this.maxEdge}|${url}`).digest('hex')
     return resolve(this.cacheRoot, hash.slice(0, 2), `${hash}.jpg`)
-  }
-
-  /** 该封面是否命中磁盘缓存（仅用于统计，不参与加载流程） */
-  private async isOnDisk(url: string): Promise<boolean> {
-    if (!this.enabled) return false
-    try {
-      await fs.access(this.filePath(url))
-      return true
-    } catch {
-      return false
-    }
   }
 
   private async readDiskCache(url: string): Promise<Buffer | null> {

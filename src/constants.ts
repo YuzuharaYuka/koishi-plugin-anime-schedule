@@ -242,10 +242,10 @@ export const BOLD_FONT_CANDIDATES: string[] = [
 /**
  * JPEG 编码质量。
  *
- * 图片以文字与细线条为主，块状伪影比在照片上明显；默认 90 兼顾清晰度与发送体积，
+ * 图片以文字与细线条为主，块状伪影比在照片上明显；默认 85 兼顾清晰度与发送体积，
  * 需要更高画质可在控制台用滑块调到 100。
  */
-export const DEFAULT_JPEG_QUALITY = 90
+export const DEFAULT_JPEG_QUALITY = 85
 
 /** 深夜档的默认起止时间：开始于当天，结束于次日 */
 export const DEFAULT_NIGHT_RANGE: [string, string] = ['21:00', '06:00']
@@ -259,7 +259,7 @@ export const DEFAULT_NIGHT_RANGE: [string, string] = ['21:00', '06:00']
  *
  * 2 更快、更省内存；3 在密集的封面与小字上收益仍可见；5 是收益递减的上限。
  */
-export const DEFAULT_SUPERSAMPLE = 3
+export const DEFAULT_SUPERSAMPLE = 2.5
 
 /** 超采样倍数的可选上限，与配置项的 `.max()` 保持一致 */
 export const MAX_SUPERSAMPLE = 5
@@ -366,10 +366,10 @@ export const IMAGE_LAYOUT = {
 
   // ---- 周历表 ----
   /** 七日列之间的间距与整张卡的内边距 */
-  weekColumnGap: 18,
+  weekColumnGap: 14,
   weekCardPadding: 16,
   /** 周历表列头高度 */
-  weekHeaderHeight: 92,
+  weekHeaderHeight: 68,
   /** 周历表条目高度、行距与标题行数 */
   weekRowHeight: 104,
   weekRowGap: 8,
@@ -393,7 +393,7 @@ export const IMAGE_LAYOUT = {
   seasonColumnGap: 20,
   seasonRowGap: 18,
   /** 网格卡片内边距与卡片高度。封面盒高即卡片高减去上下内边距与元信息高度 */
-  seasonPadding: 8,
+  seasonPadding: 5,
   seasonCardHeight: 292,
   /** 标题行数与行高（固定两行，保证首播时间、ID 与评分在同一基线） */
   seasonTitleLines: 2,
@@ -408,7 +408,7 @@ export const IMAGE_LAYOUT = {
 export const IMAGE_THEME = {
   background: '#f4f5f8',
   surface: '#ffffff',
-  cardBorder: '#e6e8ef',
+  cardBorder: '#e3e6ed',
   divider: '#eef0f5',
   /**
    * 强调色：时刻、日期、「今天」高亮，以及详情卡的已播集数与峰值柱。
@@ -421,22 +421,26 @@ export const IMAGE_THEME = {
   badge: '#eef1f7',
   /** 强调色的浅色底：软胶囊用 */
   accentSoft: '#fdeceb',
+  badgeText: '#ad383e',
+  pastTime: '#a28489',
+  coverBorder: '#dce0ea',
+  nextBorder: '#f4a5a5',
   /** 未播集数 / 禁用态的浅灰底 */
   inert: '#f3f4f6',
   /** 未播集数的文字色，比 muted 更浅，明确表示「还没到」 */
-  inertText: '#9ca3af',
+  inertText: '#81899a',
   /** 未播集数的描边：仅靠底色时与白色卡片难以区分，需勾出轮廓 */
   inertBorder: '#e5e7eb',
   /** 评分柱的非峰值色 */
   scoreBar: '#fecaca',
   title: '#1f2330',
   body: '#5a6172',
-  muted: '#9aa1b1',
+  muted: '#747e91',
   onAccent: '#ffffff',
   /** 评分：橙金色，全插件统一 */
   score: '#e69a3a',
-  /** 卡片投影：略深一点，白色卡片才从浅灰背景上立起来 */
-  shadow: 'rgba(31, 35, 48, 0.10)',
+  /** 密集卡片使用轻投影 */
+  shadow: 'rgba(31, 35, 48, 0.065)',
   /** 封面投影，比卡片投影更轻 */
   coverShadow: 'rgba(0, 0, 0, 0.06)',
 }
@@ -448,6 +452,9 @@ export const IMAGE_THEME = {
  * 日期文案由 `formatDayLabel` 按语言格式化，不再硬编码在表格里。
  */
 export interface Messages {
+  locale: PluginLocale
+  scoreLabel: string
+  emptyFiltered: string
   weekdayNames: string[]
   dailyHeader: (date: string) => string
   nightHeader: (date: string, start: string, end: string) => string
@@ -476,18 +483,23 @@ export interface Messages {
   summaryOf: (total: number, lateNight: number) => string
   truncated: (shown: number, total: number) => string
   footer: string
+  infoSource: string
   /** 周历表表头的日期区间，例如 `9月21日 - 9月27日`；两端已由 formatDayLabel 本地化 */
   rangeLabel: (start: string, end: string) => string
   /** 已在订阅列表里的作品，条目上的气泡 */
+  estimated: string
+  pendingTime: string
   subscribedBadge: string
 
   // ── 作品详情卡（`anime.info`）──
-  /** 详情卡页脚的数据更新时间 */
-  infoUpdated: (moment: string) => string
+  /** 图片页脚的生成时间 */
+  generatedAt: (moment: string) => string
   /** 连载状态 */
   infoAiring: string
   infoFinished: string
   infoUpcoming: string
+  infoHiatus: string
+  infoCancelled: string
   infoUnknown: string
   /** 区块标题 */
   infoSummary: string
@@ -506,20 +518,25 @@ export interface Messages {
   searchHeader: (count: number, keyword: string) => string
   /** 时间轴上「现在」的分界线标签 */
   nowLabel: (clock: string) => string
+  startsIn: (minutes: number) => string
+  unrated: string
 }
 
 const ZH_CN: Messages = {
+  locale: 'zh-CN',
+  scoreLabel: '评分',
+  emptyFiltered: '该时段没有订阅作品。',
   weekdayNames: ['周日', '周一', '周二', '周三', '周四', '周五', '周六'],
   dailyHeader: (date) => `今日番剧更新 (${date})`,
   nightHeader: (date, start, end) => `今晚深夜档 (${date} ${start}–${end})`,
   weeklyHeader: (start, end) => `本周番剧更新 (${start} 至 ${end})`,
   seasonHeader: (label) => `${label} 新番表`,
   subHeader: (count) => `订阅番剧更新 (共 ${count} 部)`,
-  emptyDaily: '今天没有符合条件的番剧播出。',
+  emptyDaily: '当天暂无符合条件的番剧。',
   emptyNight: '今晚没有符合条件的深夜档节目。',
-  emptyWeekly: '本周没有符合条件的番剧播出。',
-  emptySeason: '本季暂时没有符合条件的番剧。',
-  emptySub: '本会话还没有订阅任何番剧，使用 `anime.sub <ID>` 添加。',
+  emptyWeekly: '未来 7 天暂无符合条件的番剧。',
+  emptySeason: '该季度暂无符合条件的新番。',
+  emptySub: '暂无订阅。发送「番剧订阅 作品名」添加。',
   noAiringSub: (count) => `本会话订阅的 ${count} 部作品今天都没有播出。`,
   daytimeGroup: '今日播出',
   tonightGroup: (date, start) => `今晚 (${date} ${start} 起)`,
@@ -530,14 +547,19 @@ const ZH_CN: Messages = {
   episodeShort: (count) => `#${count}`,
   summaryOf: (total, lateNight) => `共 ${total} 部作品${lateNight ? `，其中 ${lateNight} 部为深夜档` : ''}`,
   truncated: (shown, total) => `仅显示前 ${shown} 部，其余 ${total - shown} 部请使用指令按需查询。`,
-  footer: '数据来源: bangumi-data / Bangumi',
+  footer: '数据来源: bangumi-data / Bangumi / AniList',
+  infoSource: '数据来源: Bangumi / AniList',
   rangeLabel: (start, end) => `${start} - ${end}`,
+  estimated: '预计 ',
+  pendingTime: '时间待定',
   subscribedBadge: '已订阅',
 
-  infoUpdated: (moment) => `数据更新于 ${moment}`,
+  generatedAt: (moment) => `生成于 ${moment}`,
   infoAiring: '连载中',
   infoFinished: '已完结',
   infoUpcoming: '未开播',
+  infoHiatus: '停播中',
+  infoCancelled: '已取消',
   infoUnknown: '状态未知',
   infoSummary: '简介',
   infoProgress: '放送进度',
@@ -549,11 +571,16 @@ const ZH_CN: Messages = {
   infoNoScore: '评分人数不足',
   infoNoSchedule: '暂无逐集档期',
   nowLabel: (clock) => `现在 ${clock}`,
-  searchHeader: (count, keyword) => `找到 ${count} 部与 "${keyword}" 相关的作品，用 \`anime.info <序号>\` 看详情、\`anime.sub <序号>\` 订阅:`,
+  startsIn: (n) => `还有 ${n} 分钟`,
+  unrated: '暂无评分',
+  searchHeader: (count, keyword) => `“${keyword}”  共 ${count} 部\n10 分钟内可发送「番剧详情 序号」或「番剧订阅 序号」。`,
 }
 
 const JA_JP: Messages = {
   ...ZH_CN,
+  locale: 'ja-JP',
+  scoreLabel: 'スコア',
+  emptyFiltered: 'この期間に放送される登録作品はありません。',
   weekdayNames: ['日曜', '月曜', '火曜', '水曜', '木曜', '金曜', '土曜'],
   dailyHeader: (date) => `本日の番組表 (${date})`,
   nightHeader: (date, start, end) => `今夜の深夜枠 (${date} ${start}〜${end})`,
@@ -575,14 +602,19 @@ const JA_JP: Messages = {
   episodeShort: (count) => `#${count}`,
   summaryOf: (total, lateNight) => `全 ${total} 作品${lateNight ? `、うち深夜枠 ${lateNight} 作品` : ''}`,
   truncated: (shown, total) => `先頭 ${shown} 作品のみ表示しています (残り ${total - shown} 作品)。`,
-  footer: 'データ提供: bangumi-data / Bangumi',
+  footer: 'データ提供: bangumi-data / Bangumi / AniList',
+  infoSource: 'データ提供: Bangumi / AniList',
   rangeLabel: (start, end) => `${start} 〜 ${end}`,
+  estimated: '予定 ',
+  pendingTime: '時刻未定',
   subscribedBadge: '登録済み',
 
-  infoUpdated: (moment) => `データ更新 ${moment}`,
+  generatedAt: (moment) => `生成日時 ${moment}`,
   infoAiring: '放送中',
   infoFinished: '完結',
   infoUpcoming: '放送前',
+  infoHiatus: '休止中',
+  infoCancelled: '放送中止',
   infoUnknown: '状態不明',
   infoSummary: 'あらすじ',
   infoProgress: '放送進捗',
@@ -594,11 +626,16 @@ const JA_JP: Messages = {
   infoNoScore: '評価者不足',
   infoNoSchedule: '話数情報なし',
   nowLabel: (clock) => `現在 ${clock}`,
+  startsIn: (n) => `あと ${n} 分`,
+  unrated: '未評価',
   searchHeader: (count, keyword) => `「${keyword}」に一致する作品が ${count} 件。\`anime.info <番号>\` で詳細、\`anime.sub <番号>\` で登録:`,
 }
 
 const EN_US: Messages = {
   ...ZH_CN,
+  locale: 'en-US',
+  scoreLabel: 'Score',
+  emptyFiltered: 'No subscribed titles in this period.',
   weekdayNames: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
   dailyHeader: (date) => `Airing today (${date})`,
   nightHeader: (date, start, end) => `Late night tonight (${date} ${start}–${end})`,
@@ -620,14 +657,19 @@ const EN_US: Messages = {
   episodeShort: (count) => `#${count}`,
   summaryOf: (total, lateNight) => `${total} titles${lateNight ? `, ${lateNight} of them late night` : ''}`,
   truncated: (shown, total) => `Showing first ${shown} of ${total} titles.`,
-  footer: 'Data: bangumi-data / Bangumi',
+  footer: 'Data: bangumi-data / Bangumi / AniList',
+  infoSource: 'Data: Bangumi / AniList',
   rangeLabel: (start, end) => `${start} - ${end}`,
+  estimated: 'Est. ',
+  pendingTime: 'TBD',
   subscribedBadge: 'Subscribed',
 
-  infoUpdated: (moment) => `Updated ${moment}`,
+  generatedAt: (moment) => `Generated ${moment}`,
   infoAiring: 'Airing',
   infoFinished: 'Finished',
   infoUpcoming: 'Upcoming',
+  infoHiatus: 'On hiatus',
+  infoCancelled: 'Cancelled',
   infoUnknown: 'Unknown',
   infoSummary: 'Synopsis',
   infoProgress: 'Progress',
@@ -639,6 +681,8 @@ const EN_US: Messages = {
   infoNoScore: 'Too few ratings',
   infoNoSchedule: 'No episode schedule',
   nowLabel: (clock) => `Now ${clock}`,
+  startsIn: (n) => `In ${n} min`,
+  unrated: 'Unrated',
   searchHeader: (count, keyword) => `Found ${count} titles matching "${keyword}". Use \`anime.info <n>\` for details or \`anime.sub <n>\` to subscribe:`,
 }
 
@@ -655,17 +699,17 @@ export function getMessages(locale: PluginLocale): Messages {
 /** 交互回复：完整句，结尾带句号 */
 export const RESPONSES = {
   needSession: '无法确定当前会话，请从聊天窗口重试。',
-  invalidKind: (value: string) => h.text(`无效的推送类型: ${value}，可选值为 daily、night、weekly、season。`),
-  invalidDigest: (value: string) => h.text(`无效的推送类型: ${value}，可选值为 daily、night、weekly、season。`),
+  invalidKind: (value: string) => h.text(`无法识别推送类型“${value}”。请填写每日、深夜、每周或季度。`),
+  invalidDigest: (value: string) => h.text(`无法识别推送类型“${value}”。请填写每日、深夜、每周或季度。`),
   invalidTid: (value: string) => h.text(`无效的作品 ID: ${value}，请使用 Bangumi 条目 ID（如 \`253104\`）或搜索结果中的序号。`),
-  invalidIndex: (value: string) => h.text(`无效的序号: ${value}，请使用订阅列表中的序号或作品 ID。`),
-  noSubscription: '本会话还没有订阅任何番剧，先使用 `anime.search <关键词>` 找到作品，再用 `anime.sub <ID>` 订阅。',
+  invalidIndex: (value: string) => h.text(`找不到“${value}”。发送「订阅列表」查看序号和 ID。`),
+  noSubscription: '暂无订阅。发送「番剧订阅 作品名」添加。',
   subscribeLimit: (limit: number) => `本会话订阅数量已达上限 (${limit} 部)，请先取消部分订阅。`,
   alreadySubscribed: (title: string) => h.text(`已经订阅过 ${title} 了。`),
   subscribeFailed: '订阅失败，请稍后重试或检查后台日志。',
-  databaseFailed: '数据库操作失败，请检查后台日志。',
+  databaseFailed: '数据库操作失败，请稍后重试。若仍失败，请联系管理员。',
   renderFailed: '图片渲染失败，已改用文本发送。',
-  emptySearch: (keyword: string) => h.text(`未找到与 "${keyword}" 相关的作品，请尝试使用日文原名或更简短的关键词。`),
+  emptySearch: (keyword: string) => h.text(`未找到“${keyword}”。可改用日文原名或更短的关键词。`),
   notFound: '未找到该作品，可能不在 bangumi-data 索引中。',
 } as const
 

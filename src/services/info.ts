@@ -44,6 +44,8 @@ export interface SubjectInfo {
   coverUrl: string
   /** 简介，已按段落拍平成单段 */
   summary: string
+  /** 图片排版保留简介原有的段落 */
+  summarySource?: string
   /** 类型，如 TV / OVA / WEB */
   type: string
   /** 首播日期 `YYYY-MM-DD`，未知为 null */
@@ -66,9 +68,9 @@ export interface SubjectInfo {
   /**
    * 连载状态。判定优先用 AniList（它对在播作品给 `RELEASING`），AniList 没有时按首末集日期推算。
    */
-  status: 'airing' | 'finished' | 'upcoming' | 'unknown'
+  status: 'airing' | 'finished' | 'upcoming' | 'hiatus' | 'cancelled' | 'unknown'
   /** 下一话的时刻（本地化文案）与话数，仅在连载中时有值 */
-  nextEpisode: { label: string; episode: number } | null
+  nextEpisode: { label: string; episode: number; atMs: number; estimated?: boolean } | null
   /** 逐集的播出日，索引 0 对应第 1 话；拿不到逐集档期时为空数组 */
   episodeDates: (string | null)[]
   /** 订阅该作品的群数，用于「已订阅」提示 */
@@ -324,6 +326,7 @@ export class InfoService {
       original: subject.name_cn?.trim() && subject.name_cn.trim() !== subject.name ? subject.name : '',
       coverUrl: subject.images?.large ?? subject.images?.common ?? subject.images?.medium ?? '',
       summary: flattenSummary(subject.summary),
+      summarySource: subject.summary,
       type: (subject.platform || this.platformOf(subject.type)).toUpperCase(),
       date: subject.date ?? null,
       airLabel: this.airLabelOf(subject.date),
@@ -387,6 +390,8 @@ export class InfoService {
     endDate: string | null,
     state: AniListState | null,
   ): SubjectInfo['status'] {
+    if (state?.status === 'HIATUS') return 'hiatus'
+    if (state?.status === 'CANCELLED') return 'cancelled'
     if (state?.status === RELEASING) return 'airing'
     if (state?.status === 'FINISHED') return 'finished'
     if (state?.status === 'NOT_YET_RELEASED') return 'upcoming'
@@ -405,12 +410,13 @@ export class InfoService {
     const next = state?.nextAiringEpisode
     if (typeof next?.airingAt === 'number' && typeof next.episode === 'number') {
       const ms = next.airingAt * 1000
-      return { label: this.formatMoment(ms), episode: next.episode }
+      if (ms <= Date.now() || !Number.isFinite(ms)) return null
+      return { label: this.formatMoment(ms), episode: next.episode, atMs: ms }
     }
     return null
   }
 
-  private formatMoment(ms: number): string {
+  formatMoment(ms: number): string {
     const date = new Date(ms + this.offsetMs(ms))
     const weekday = this.messages.weekdayNames[date.getUTCDay()] ?? ''
     const pad = (value: number) => String(value).padStart(2, '0')

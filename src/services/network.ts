@@ -95,18 +95,14 @@ export class HttpClient {
     const detail = errorMessage(error)
     if (isTimeoutError(error, undefined, detail)) {
       this.logger.warn(
-        '[network] 出网请求超时（%s）。浏览器能打开不代表 Node 侧能及时完成：'
-        + '浏览器有更长的超时与 IPv4/IPv6 竞速回退。可调大「默认请求超时」，或启用 '
-        + '`@koishijs/plugin-proxy-agent` 走代理。',
+        '[network] 请求超时（%s）。请检查代理或调大请求超时时间。',
         detail,
       )
       return
     }
     if (!this.withoutAnyProxy) return
     this.logger.warn(
-      '[network] 出网请求失败（%s）。Bangumi 接口与图床（lain.bgm.tv）在中国大陆通常无法直连；'
-      + '若已在浏览器中确认可达，则多为 DNS/IPv6 或连接被重置，可启用 '
-      + '`@koishijs/plugin-proxy-agent` 并填写代理地址（如 `http://127.0.0.1:7890` 或 `socks5h://127.0.0.1:1080`）。',
+      '[network] 请求失败（%s）。请检查网络连接，必要时配置 proxy-agent。',
       detail,
     )
   }
@@ -116,7 +112,7 @@ export class HttpClient {
     const proxy = this.koishiProxy
     if (!proxy || this.loggedProxy === proxy) return
     this.loggedProxy = proxy
-    this.logger.info('[network] 出网代理: %s（来自 Koishi http 服务）', proxy)
+    this.logger.debug('[network] 使用 Koishi HTTP 服务配置的代理')
   }
 
   /** GET，返回响应体 */

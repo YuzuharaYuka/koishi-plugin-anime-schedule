@@ -9,14 +9,19 @@ import { font, FONT_SIZE, registerFonts } from './fonts'
 import { CoverStore } from './covers'
 import { formatClock, formatMoment, getTimeZoneOffsetMs, parseClock } from '../utils/time'
 import type { SubjectInfo } from '../services/info'
+import { createHash } from 'node:crypto'
+import { airingLabel, nextLine } from './countdown'
 import { renderInfoCard } from './info'
 import {
   drawCard,
+  drawClock,
+  drawTitle,
   drawContainImage,
   drawCoverPlaceholder,
   drawPill,
   fillRoundRect,
   fitText,
+  wrapText,
   THEME,
 } from './canvas'
 
@@ -64,6 +69,45 @@ export function toRenderPayload(digest: Digest, messages: Messages): RenderPaylo
 export class Renderer {
   private readonly covers: CoverStore
   private ready = false
+  private readonly images = new Map<string, Buffer>()
+  private readonly pending = new Map<string, Promise<Buffer>>()
+  private cacheMinute = -1
+  private imageBytes = 0
+
+  /** 只复用同一分钟内完全相同的画面，按字节限制成品总量。失败的任务可立即重试。 */
+  private cached(input: unknown, draw: () => Promise<Buffer>): Promise<Buffer> {
+    const minute = Math.floor(Date.now() / 60000)
+    if (minute !== this.cacheMinute) {
+      this.images.clear()
+      this.imageBytes = 0
+      this.cacheMinute = minute
+    }
+    const { locale, timeZone, output, render, schedule } = this.config
+    const key = createHash('sha256').update(JSON.stringify([
+      minute, locale, timeZone, output, render, schedule.nightRange, input,
+    ])).digest('hex')
+    const hit = this.images.get(key)
+    if (hit) {
+      this.logger.debug('[render] 复用缓存图片，%d KB', Math.ceil(hit.length / 1024))
+      return Promise.resolve(hit)
+    }
+    const running = this.pending.get(key)
+    if (running) return running
+    const task = draw().then(buffer => {
+      const limit = 32 * 1024 * 1024
+      if (minute !== this.cacheMinute || buffer.length > limit) return buffer
+      for (const [id, old] of this.images) {
+        if (this.imageBytes + buffer.length <= limit) break
+        this.images.delete(id)
+        this.imageBytes -= old.length
+      }
+      this.images.set(key, buffer)
+      this.imageBytes += buffer.length
+      return buffer
+    }).finally(() => this.pending.delete(key))
+    this.pending.set(key, task)
+    return task
+  }
   /**
    * 超采样倍数。画布按「逻辑尺寸 × 该值」建立并在上下文上等比 `scale`，各版面坐标
    * 无需改动；文字按更高像素密度栅格化，缩回目标尺寸后笔画更锐利。
@@ -93,50 +137,49 @@ export class Renderer {
     return getMessages(this.config.locale)
   }
 
-  async render(payload: RenderPayload): Promise<Buffer> {
-    this.init()
-    const started = Date.now()
-    const canvas = await this.draw(payload)
-    const scale = canvas.width / this.canvasWidth(payload)
-    const encoded = await canvas.encode('jpeg', this.config.render.jpegQuality)
-    this.logger.debug(
-      '[render] %s 出图完成（%dms），尺寸 %dx%d（超采样 %sx），%d bytes（jpeg q=%d）',
-      payload.kind,
-      Date.now() - started,
-      canvas.width,
-      canvas.height,
-      scale.toFixed(2),
-      encoded.length,
-      this.config.render.jpegQuality,
-    )
-    releaseSurface(canvas)
-    return encoded
+  render(payload: RenderPayload, reuse = true): Promise<Buffer> {
+    const draw = () => this.encode(payload.kind, () => this.draw(payload))
+    if (!reuse) return draw()
+    // 时间轴上的分界线、临播提示可能在同一分钟内变化。其余排版不依赖请求的毫秒数。
+    const timeline = this.config.output.layout !== 'list' && payload.kind !== 'weekly' && payload.kind !== 'season'
+    const now = timeline ? [
+      Math.floor(payload.now / 60000),
+      payload.groups.map(group => group.items.map(item => {
+        const delta = item.atMs - payload.now
+        return delta <= 0 ? -1 : delta >= 3600000 ? 0 : Math.ceil(delta / 60000)
+      })),
+    ] : undefined
+    return this.cached({ ...payload, now }, draw)
   }
 
-  /**
-   * 渲染单部作品的详情卡（`anime.info`）：与推送表共用封面缓存与字体，但排版完全独立
-   * （见 `render/info.ts`），封面单独取一张、不复用推送表的批量加载。
-   */
-  async renderInfo(info: SubjectInfo): Promise<Buffer> {
+  renderInfo(info: SubjectInfo): Promise<Buffer> {
+    return this.cached(['info', info, nextLine(info, this.messages)], () => this.encode('info', async () => {
+      const covers = await this.covers.load([info], 1)
+      const card = renderInfoCard({
+        info,
+        messages: this.messages,
+        cover: covers.get(info.coverUrl) ?? null,
+        footer: this.messages.generatedAt(formatMoment(Date.now(), this.config.timeZone, this.messages.weekdayNames)),
+      })
+      const { canvas, ctx } = this.createSurface(card.width, card.height)
+      card.draw(ctx)
+      return canvas
+    }))
+  }
+
+  private async encode(kind: string, draw: () => Promise<Canvas>): Promise<Buffer> {
     this.init()
     const started = Date.now()
-    const covers = await this.covers.load([info], 1)
-    const cover = covers.get(info.coverUrl) ?? null
-    const card = renderInfoCard({
-      info,
-      messages: this.messages,
-      cover,
-      footer: this.messages.infoUpdated(formatMoment(Date.now(), this.config.timeZone, this.messages.weekdayNames)),
-    })
-    const { canvas, ctx } = this.createSurface(card.width, card.height)
-    card.draw(ctx)
-    const encoded = await canvas.encode('jpeg', this.config.render.jpegQuality)
-    this.logger.debug(
-      '[render] info 出图完成 (%dms)，尺寸 %dx%d，%d bytes',
-      Date.now() - started, card.width, card.height, encoded.length,
-    )
-    releaseSurface(canvas)
-    return encoded
+    const canvas = await draw()
+    try {
+      const drawn = Date.now()
+      const encoded = await canvas.encode('jpeg', this.config.render.jpegQuality)
+      this.logger.debug('[render] %s 加载及绘制 %dms，编码 %dms，%dx%d，%d bytes',
+        kind, drawn - started, Date.now() - drawn, canvas.width, canvas.height, encoded.length)
+      return encoded
+    } finally {
+      releaseSurface(canvas)
+    }
   }
 
   private async draw(payload: RenderPayload): Promise<Canvas> {
@@ -167,7 +210,8 @@ export class Renderer {
   /** 评分文本，未开启评分展示时为空 */
   private scoreText(item: DigestItem): string {
     if (!this.config.output.showScore || !item.score) return ''
-    return item.score
+    const value = item.scoreValue ?? Number(item.score)
+    return Number.isFinite(value) && value > 0 ? value.toFixed(1) : ''
   }
 
   /** `ID:400602`，与 `anime.sub <ID>` 的参数写法一致 */
@@ -177,7 +221,7 @@ export class Renderer {
 
   /**
    * 条目的「已订阅」气泡，各版面共用。调用方给的是**气泡右边缘**，气泡向左展开，
-   * 不会盖住右侧的 ID 或标题；`bottom` 为 `true` 时 `y` 视为底边，用于贴在卡片右下角。
+   * 不会盖住右侧的 ID 或标题；`y` 为气泡底边。
    */
   private drawSubscribedBadge(
     ctx: SKRSContext2D,
@@ -185,28 +229,42 @@ export class Renderer {
     right: number,
     y: number,
     cardWidth: number,
-    bottom = false,
   ): void {
     if (!item.subscribed) return
     const size = cardWidth < 200 ? FONT_SIZE.badge : FONT_SIZE.badge + 1
     const height = size + 10
     const paddingX = 7
-    const top = bottom ? y - height : y
+    const top = y - height
     ctx.font = font(size, true)
     const width = ctx.measureText(this.messages.subscribedBadge).width + paddingX * 2
     drawPill(ctx, this.messages.subscribedBadge, right - width, top, {
       font: font(size, true),
-      color: THEME.onAccent,
-      background: THEME.accent,
+      color: THEME.badgeText,
+      background: THEME.accentSoft,
       height,
       paddingX,
     })
   }
 
-  /** 批量加载本次绘制用到的封面；`limit` 为 0 时表示不限制 */
-  private async loadCovers(items: DigestItem[], limit = this.config.render.coverLimit): Promise<Map<string, Canvas | null>> {
+  /** 按实际显示尺寸解码，详情仍使用配置允许的最大边长。 */
+  private async loadCovers(items: DigestItem[], kind?: Digest['kind'], budgetMs?: number): Promise<Map<string, Canvas | null>> {
     if (!this.config.output.showCover) return new Map()
-    return this.covers.load(items, limit)
+    const L = IMAGE_LAYOUT
+    let height: number = L.mediaHeight
+    if (this.config.output.layout !== 'list') {
+      if (kind === 'weekly') height = L.weekMediaHeight
+      if (kind === 'season') {
+        const width = Math.floor((L.seasonWidth - 2 * L.padding - (L.seasonColumns - 1) * L.seasonColumnGap) / L.seasonColumns)
+        height = Math.round((width - 2 * L.seasonPadding) / L.seasonCoverRatio)
+      }
+    }
+    return this.covers.load(items, this.config.render.coverLimit, height * this.scale, budgetMs)
+  }
+
+  async warmCovers(digest: Digest): Promise<void> {
+    const groups = digest.groups.filter(group => group.items.length)
+    const ordered = digest.kind === 'weekly' && this.config.output.layout !== 'list' ? this.coverDrawOrder(groups) : null
+    await this.loadCovers(ordered ?? groups.flatMap(group => group.items), digest.kind, 45000)
   }
 
   /** 没有条目时的兜底：只画页眉与一行空提示，避免出现 NaN 高度的画布 */
@@ -264,7 +322,7 @@ export class Renderer {
 
     const elements: Element[] = []
     const dayGap = showDayHeader ? L.timelineDayHeaderHeight : 0
-    const separatorGap = L.rowGap * 3
+    const separatorGap = L.rowGap
     let cursor = L.headerHeight + L.rowGap
     let nowPlaced = false
 
@@ -315,7 +373,7 @@ export class Renderer {
       } else {
         this.drawTimelineEntry(
           ctx, element.item, covers.get(element.item.coverUrl) ?? null,
-          spineX, element.centre - L.rowHeight / 2, night,
+          spineX, element.centre - L.rowHeight / 2, night, payload.now,
         )
       }
     }
@@ -364,7 +422,9 @@ export class Renderer {
     ctx.fillStyle = THEME.accent
     ctx.textAlign = 'right'
     ctx.textBaseline = 'middle'
-    ctx.fillText(this.messages.nowLabel(formatClock(now, this.config.timeZone)), spineX - L.timelineTimeGap, centreY)
+    const label = this.messages.nowLabel(formatClock(now, this.config.timeZone))
+    const right = spineX - L.timelineTimeGap
+    ctx.fillText(label, right, centreY, right - 8)
     ctx.textAlign = 'left'
     ctx.textBaseline = 'top'
   }
@@ -400,21 +460,7 @@ export class Renderer {
     ctx.textAlign = 'left'
   }
 
-  /**
-   * 时间轴上的单个条目：时刻 + 圆点 + 卡片。
-   *
-   * 卡片内部是**两行流式布局**，而不是每个属性各占一行：
-   *
-   * ```
-   * ┌──────┬──────────────────────────────────────────┐
-   * │      │ 葬送的芙莉莲                    [已订阅]  │
-   * │ 封面 │ 第 3 话 · ID:529935 ·              8.52  │
-   * └──────┴──────────────────────────────────────────┘
-   * ```
-   *
-   * 文字区**顶部对齐**（不是垂直居中）：标题首行基线因此在所有卡片上一致，
-   * 与有没有评分、集数是否显示都无关。
-   */
+  /** 已过预定时间的条目仅弱化时刻和圆点。 */
   private drawTimelineEntry(
     ctx: SKRSContext2D,
     item: DigestItem,
@@ -422,6 +468,7 @@ export class Renderer {
     spineX: number,
     y: number,
     night: boolean,
+    now: number,
   ): void {
     const L = IMAGE_LAYOUT
     const centreY = y + L.rowHeight / 2
@@ -434,12 +481,12 @@ export class Renderer {
     ctx.textAlign = 'right'
     ctx.textBaseline = 'middle'
     ctx.font = font(FONT_SIZE.cardTime, true)
-    ctx.fillStyle = THEME.accent
-    ctx.fillText(this.displayTime(item, night), spineX - L.timelineTimeGap, centreY)
+    const until = item.atMs - now
+    ctx.fillStyle = until <= 0 ? THEME.pastTime : THEME.accent
+    drawClock(ctx, airingLabel(item, this.messages, this.displayTime(item, night)), spineX - L.timelineTimeGap, centreY)
 
     ctx.beginPath()
     ctx.arc(spineX, centreY, L.timelineDot, 0, Math.PI * 2)
-    ctx.fillStyle = THEME.accent
     ctx.fill()
 
     const inner = cardWidth - L.rowPadding * 2
@@ -454,18 +501,13 @@ export class Renderer {
 
     const textX = this.config.output.showCover ? cardLeft + L.rowPadding + mediaWidth + L.mediaGap : cardLeft + L.rowPadding
     const textRight = cardLeft + L.rowPadding + inner
-    this.drawRowCardText(ctx, item, textX, y + L.rowPadding, textRight - textX)
+    this.drawRowCardText(ctx, item, textX, y + L.rowPadding, textRight - textX, '', until)
   }
 
   /**
    * 行卡片的标题与元信息。时间轴与列表排版共用。
    *
-   * 行数由是否双语决定，两种情况下标题区都是两行，元信息行位置因此固定：
-   *
-   * | 样式 | 版位 |
-   * | :--- | :--- |
-   * | 单语（`localized` / `original`） | 标题占两行、可折行；元信息在第 3 行 |
-   * | 双语（`both`） | 中文一行、原名一行，均不折行，超出补省略号；元信息在第 3 行 |
+   * 短标题与元信息整体垂直居中，双语标题各占一行。
    */
   private drawRowCardText(
     ctx: SKRSContext2D,
@@ -473,11 +515,13 @@ export class Renderer {
     left: number,
     top: number,
     width: number,
+    time = '',
+    until = 0,
   ): void {
     const L = IMAGE_LAYOUT
     const titleRight = left + width
     const badgeWidth = item.subscribed ? this.measure(ctx, this.messages.subscribedBadge, FONT_SIZE.badge, true) + 14 : 0
-    // 订阅标记占右上角，标题首行需避让
+    // 标记与标题首行对齐，第二行可用完整宽度
     const firstLineWidth = width - badgeWidth - (badgeWidth ? 8 : 0)
     const dual = Boolean(item.titleOriginal)
 
@@ -487,16 +531,19 @@ export class Renderer {
     // ── 标题 ──
     // 字体必须先设：`wrapText` 用当前 `ctx.font` 量宽度，否则会按上一段残留的字号折行
     ctx.font = font(FONT_SIZE.cardTitle, true)
-    const titleLines = this.wrapText(ctx, item.name, firstLineWidth, dual ? 1 : L.cardTitleLines)
+    const titleLines = wrapText(ctx, item.name, width, dual ? 1 : L.cardTitleLines, firstLineWidth)
+    const titleBlockHeight = (dual ? 2 : titleLines.length) * L.cardTitleLineHeight
+    const blockHeight = titleBlockHeight + L.cardLineGap + 18
+    top += Math.floor((L.rowHeight - 2 * L.rowPadding - blockHeight) / 2)
     ctx.fillStyle = THEME.title
     titleLines.forEach((line, index) => {
-      ctx.fillText(line, left, top + index * L.cardTitleLineHeight)
+      drawTitle(ctx, line, left, top + index * L.cardTitleLineHeight)
     })
 
     if (item.subscribed) {
       drawPill(ctx, this.messages.subscribedBadge, titleRight - badgeWidth, top + 1, {
         font: font(FONT_SIZE.badge, true),
-        color: THEME.accent,
+        color: THEME.badgeText,
         background: THEME.accentSoft,
         height: 20,
         paddingX: 7,
@@ -511,25 +558,40 @@ export class Renderer {
     }
 
     // 元信息行：集数 → ID → 评分，依次排开，不加底框
-    const titleBlockHeight = (dual ? 2 : L.cardTitleLines) * L.cardTitleLineHeight
     const metaTop = top + titleBlockHeight + L.cardLineGap
     const metaCentre = metaTop + 9
     let cursor = left
+    let metaRight = titleRight
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
 
+    if (item.timeStatus !== 'pending' && until > 0 && until < 3600000) {
+      ctx.font = font(FONT_SIZE.cardMeta, true)
+      ctx.fillStyle = THEME.accent
+      ctx.textAlign = 'right'
+      const label = this.messages.startsIn(Math.ceil(until / 60000))
+      ctx.fillText(label, titleRight, metaCentre)
+      metaRight -= ctx.measureText(label).width + 8
+      ctx.textAlign = 'left'
+    }
+    if (time) {
+      ctx.font = font(FONT_SIZE.cardMeta, true)
+      ctx.fillStyle = THEME.accent
+      cursor += drawClock(ctx, fitText(ctx, time, width), left, metaCentre) + 8
+    }
     const episode = this.episodeText(item)
     if (episode) {
       ctx.font = font(FONT_SIZE.cardMeta, true)
       ctx.fillStyle = THEME.accent
-      ctx.fillText(episode, cursor, metaCentre)
-      cursor += ctx.measureText(episode).width + 8
+      const label = fitText(ctx, episode, metaRight - cursor)
+      ctx.fillText(label, cursor, metaCentre)
+      cursor += ctx.measureText(label).width + 8
     }
     const id = this.idText(item)
     if (id) {
       ctx.font = font(FONT_SIZE.cardMeta)
       ctx.fillStyle = THEME.muted
-      const text = fitText(ctx, id, Math.max(0, titleRight - cursor))
+      const text = fitText(ctx, id, Math.max(0, metaRight - cursor))
       ctx.fillText(text, cursor, metaCentre)
       cursor += ctx.measureText(text).width + 8
     }
@@ -537,7 +599,7 @@ export class Renderer {
     if (score) {
       ctx.font = font(FONT_SIZE.cardMeta, true)
       ctx.fillStyle = THEME.score
-      ctx.fillText(score, cursor, metaCentre)
+      ctx.fillText(fitText(ctx, score, metaRight - cursor), cursor, metaCentre)
     }
 
     ctx.textAlign = 'left'
@@ -547,8 +609,11 @@ export class Renderer {
 
   /** 量一段文字的像素宽度（用于给右侧元素让位） */
   private measure(ctx: SKRSContext2D, text: string, size: number, bold = false): number {
+    const previous = ctx.font
     ctx.font = font(size, bold)
-    return ctx.measureText(text).width
+    const width = ctx.measureText(text).width
+    ctx.font = previous
+    return width
   }
 
 
@@ -581,7 +646,7 @@ export class Renderer {
   private async drawWeekGrid(payload: RenderPayload): Promise<Canvas> {
     const L = IMAGE_LAYOUT
     const groups = payload.groups.filter((group) => group.items.length > 0)
-    const covers = await this.loadCovers(this.coverDrawOrder(groups) ?? groups.flatMap((group) => group.items))
+    const covers = await this.loadCovers(this.coverDrawOrder(groups) ?? groups.flatMap((group) => group.items), 'weekly')
 
     const columns = Math.max(1, groups.length)
     const width = L.weekWidth
@@ -589,7 +654,7 @@ export class Renderer {
     const columnWidth = Math.floor((contentWidth - L.weekColumnGap * (columns - 1)) / columns)
     const rows = Math.max(...groups.map((group) => group.items.length), 1)
     const cardTop = L.headerHeight
-    const cardHeight = L.weekHeaderHeight + rows * (L.weekRowHeight + L.weekRowGap) + L.weekCardPadding
+    const cardHeight = L.weekHeaderHeight + rows * L.weekRowHeight + (rows - 1) * L.weekRowGap + L.weekCardPadding
     const height = cardTop + cardHeight + L.footerHeight
 
     const { canvas, ctx } = this.createSurface(width, height)
@@ -626,7 +691,7 @@ export class Renderer {
   ): void {
     const L = IMAGE_LAYOUT
     const today = !!group.isToday
-    const headerY = top + 34
+    const headerY = top + 27
 
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
@@ -642,14 +707,13 @@ export class Renderer {
     ctx.textAlign = 'left'
 
     ctx.strokeStyle = today ? THEME.accent : THEME.divider
-    ctx.lineWidth = 1
+    ctx.lineWidth = today ? 2 : 1
     ctx.beginPath()
     ctx.moveTo(x, headerY + 20)
     ctx.lineTo(x + width - 4, headerY + 20)
     ctx.stroke()
 
     const startY = top + L.weekHeaderHeight
-    const rowWidth = width - 6
     group.items.forEach((item, index) => {
       this.drawWeekEntry(
         ctx,
@@ -657,7 +721,7 @@ export class Renderer {
         covers.get(item.coverUrl) ?? null,
         x,
         startY + index * (L.weekRowHeight + L.weekRowGap),
-        rowWidth,
+        width,
       )
     })
   }
@@ -685,8 +749,8 @@ export class Renderer {
     const mediaX = x + 8
     if (showCover) {
       const mediaY = centreY - mediaHeight / 2
-      if (cover) drawContainImage(ctx, cover, mediaX, mediaY, mediaWidth, mediaHeight, { radius: 5 })
-      else drawCoverPlaceholder(ctx, item.name, mediaX, mediaY, mediaWidth, mediaHeight, 5)
+      if (cover) drawContainImage(ctx, cover, mediaX, mediaY, mediaWidth, mediaHeight, { radius: L.mediaRadius })
+      else drawCoverPlaceholder(ctx, item.name, mediaX, mediaY, mediaWidth, mediaHeight, L.mediaRadius)
     }
 
     const textX = showCover ? mediaX + mediaWidth + 8 : x + 10
@@ -695,24 +759,24 @@ export class Renderer {
     ctx.textAlign = 'left'
     ctx.textBaseline = 'middle'
 
-    // 第一行：时刻 + 集数 + 气泡（气泡同行，不占标题宽度）。日期就是列头，这里不再重复
+    // 第一行：时刻与集数
     let cursor = textX
     ctx.font = font(FONT_SIZE.weekTime, true)
     ctx.fillStyle = THEME.accent
-    ctx.fillText(item.time, cursor, y + 18)
+    const clockWidth = drawClock(ctx, airingLabel(item, this.messages), cursor, y + 18)
     const episode = this.episodeText(item)
     if (episode) {
-      cursor += ctx.measureText(item.time).width + 8
+      cursor += clockWidth + 8
       ctx.font = font(FONT_SIZE.weekTime)
       ctx.fillText(fitText(ctx, episode, Math.max(20, x + width - 8 - cursor)), cursor, y + 18)
     }
     // 第二行起：标题（最多两行）
     ctx.font = font(FONT_SIZE.weekTitle, true)
     ctx.fillStyle = THEME.title
-    const lines = this.wrapText(ctx, item.name, maxWidth, L.weekTitleLines)
-    let titleY = y + 44
+    const lines = wrapText(ctx, item.name, maxWidth, L.weekTitleLines)
+    let titleY = y + L.weekRowHeight / 2 - (lines.length - 1) * L.weekTitleLineHeight / 2
     for (let index = 0; index < L.weekTitleLines; index++) {
-      if (lines[index]) ctx.fillText(lines[index], textX, titleY)
+      if (lines[index]) drawTitle(ctx, lines[index], textX, titleY)
       titleY += L.weekTitleLineHeight
     }
 
@@ -721,12 +785,18 @@ export class Renderer {
     if (id) {
       ctx.font = font(FONT_SIZE.itemMeta)
       ctx.fillStyle = THEME.muted
-      ctx.fillText(fitText(ctx, id, maxWidth), textX, titleY + 1)
+      const reserved = item.subscribed
+        ? this.measure(ctx, this.messages.subscribedBadge, FONT_SIZE.badge + (width < 200 ? 0 : 1), true) + 20
+        : 0
+      const available = maxWidth - reserved
+      const idWidth = ctx.measureText(id).width
+      if (idWidth > available) ctx.font = font(Math.max(9, Math.floor(FONT_SIZE.itemMeta * available / idWidth)))
+      ctx.fillText(fitText(ctx, id, available), textX, y + L.weekRowHeight - 18)
     }
 
     // 气泡最后画，贴在**右下角**：顶部那条「时刻 + 集数」的窄行挤不下（会把集数挤掉），
     // 右下角既不挡文字，也不与封面争空间
-    this.drawSubscribedBadge(ctx, item, x + width - 8, y + L.weekRowHeight - 8, width, true)
+    this.drawSubscribedBadge(ctx, item, x + width - 8, y + L.weekRowHeight - 8, width)
   }
 
   // #endregion
@@ -736,23 +806,20 @@ export class Renderer {
   /** 卡片列表：逐条铺开的长图，条目多时折成两栏 */
   private async drawList(payload: RenderPayload): Promise<Canvas> {
     const L = IMAGE_LAYOUT
-    const flat: { item: DigestItem; label: string; first: boolean }[] = []
-    for (const group of payload.groups) {
-      group.items.forEach((item, index) => flat.push({ item, label: group.label, first: index === 0 }))
-    }
-    const drawable = flat.slice(0, IMAGE_MAX_CARDS)
-    const covers = await this.loadCovers(drawable.map((entry) => entry.item))
     const width = this.canvasWidth(payload)
-
-    // 条目较多时折成两栏，否则长图会被平台压得看不清
-    const columns = drawable.length > IMAGE_LIST_TWO_COLUMN_AT ? 2 : 1
-    const rows: { header: string; entries: typeof drawable }[] = []
-    let cursor = 0
-    while (cursor < drawable.length) {
-      const slice = drawable.slice(cursor, cursor + columns)
-      rows.push({ header: slice[0]?.first ? slice[0].label : '', entries: slice })
-      cursor += columns
+    const total = payload.groups.reduce((sum, group) => sum + group.items.length, 0)
+    const columns = total > IMAGE_LIST_TWO_COLUMN_AT ? 2 : 1
+    const rows: { header: string; entries: DigestItem[] }[] = []
+    let remaining = payload.kind === 'weekly' || payload.kind === 'season' ? total : IMAGE_MAX_CARDS
+    // 每个日期独立起行，避免奇数条目的末行挤掉下一组标题。
+    for (const group of payload.groups) {
+      const items = group.items.slice(0, remaining)
+      remaining -= items.length
+      for (let i = 0; i < items.length; i += columns) {
+        rows.push({ header: i === 0 ? group.label : '', entries: items.slice(i, i + columns) })
+      }
     }
+    const covers = await this.loadCovers(rows.flatMap(row => row.entries))
 
     const height = L.headerHeight
       + rows.reduce((sum, row) => sum + (row.header ? L.sectionHeaderHeight : 0) + L.rowHeight + L.cardGap, 0)
@@ -762,17 +829,17 @@ export class Renderer {
     const { canvas, ctx } = this.createSurface(width, height)
     this.drawHeader(ctx, payload, width)
 
-    const available = Math.floor((width - L.padding * 2 - L.cardColumnGap * (columns - 1)) / columns)
-    const cardWidth = Math.min(L.rowCardWidth, available)
+    const cardWidth = Math.floor((width - L.padding * 2 - L.cardColumnGap * (columns - 1)) / columns)
     let y = L.headerHeight + L.rowGap
     for (const row of rows) {
       if (row.header) {
         this.drawSectionHeader(ctx, row.header, y, width)
         y += L.sectionHeaderHeight
       }
-      row.entries.forEach((entry, index) => {
+      row.entries.forEach((item, index) => {
         const x = L.padding + index * (cardWidth + L.cardColumnGap)
-        this.drawListCard(ctx, entry.item, covers.get(entry.item.coverUrl) ?? null, x, y, cardWidth)
+        const time = payload.kind === 'season' ? this.premiereLabel(item) : airingLabel(item, this.messages)
+        this.drawListCard(ctx, item, covers.get(item.coverUrl) ?? null, x, y, cardWidth, time)
       })
       y += L.rowHeight + L.cardGap
     }
@@ -808,6 +875,7 @@ export class Renderer {
     x: number,
     y: number,
     width: number,
+    time: string,
   ): void {
     const L = IMAGE_LAYOUT
     drawCard(ctx, x, y, width, L.rowHeight, L.rowRadius, { shadow: true })
@@ -824,7 +892,7 @@ export class Renderer {
 
     const textX = this.config.output.showCover ? x + L.rowPadding + mediaWidth + L.mediaGap : x + L.rowPadding
     const textRight = x + L.rowPadding + inner
-    this.drawRowCardText(ctx, item, textX, y + L.rowPadding, textRight - textX)
+    this.drawRowCardText(ctx, item, textX, y + L.rowPadding, textRight - textX, time)
   }
 
   // #endregion
@@ -838,7 +906,7 @@ export class Renderer {
   private async drawSeason(payload: RenderPayload): Promise<Canvas> {
     const L = IMAGE_LAYOUT
     const items = payload.groups.flatMap((group) => group.items)
-    const covers = await this.loadCovers(items)
+    const covers = await this.loadCovers(items, 'season')
 
     const columns = L.seasonColumns
     const width = L.seasonWidth
@@ -846,7 +914,8 @@ export class Renderer {
       (width - L.padding * 2 - L.seasonColumnGap * (columns - 1)) / columns,
     )
     const rows = Math.ceil(items.length / columns)
-    const gridHeight = rows > 0 ? rows * L.seasonCardHeight + (rows - 1) * L.seasonRowGap : 0
+    const cardHeight = L.seasonCardHeight
+    const gridHeight = rows > 0 ? rows * cardHeight + (rows - 1) * L.seasonRowGap : 0
     const height = L.headerHeight + gridHeight + L.footerHeight + L.rowGap
 
     const { canvas, ctx } = this.createSurface(width, height)
@@ -856,12 +925,21 @@ export class Renderer {
       const column = index % columns
       const row = Math.floor(index / columns)
       const x = L.padding + column * (cardWidth + L.seasonColumnGap)
-      const y = L.headerHeight + row * (L.seasonCardHeight + L.seasonRowGap)
-      this.drawSeasonCard(ctx, item, covers.get(item.coverUrl) ?? null, x, y, cardWidth)
+      const y = L.headerHeight + row * (cardHeight + L.seasonRowGap)
+      this.drawSeasonCard(ctx, item, covers.get(item.coverUrl) ?? null, x, y, cardWidth, cardHeight)
     })
 
     this.drawFooter(ctx, payload, width, height)
     return canvas
+  }
+
+  /** 日期和时刻分开兜底，避免日期过长时把首播时刻截掉。 */
+  private premiereLabel(item: DigestItem): string {
+    const label = item.airLabel?.trim() || this.formatDateLabel(item.date)
+    if (item.timeStatus === 'pending' || /\d{1,2}:\d{2}/.test(label)) return airingLabel(item, this.messages, label)
+    const time = item.time?.trim() || (Number.isFinite(item.atMs) && item.atMs > 0
+      ? formatClock(item.atMs, this.config.timeZone) : '')
+    return airingLabel(item, this.messages, [label, time].filter(Boolean).join(' '))
   }
 
   private drawSeasonCard(
@@ -871,9 +949,10 @@ export class Renderer {
     x: number,
     y: number,
     width: number,
+    height: number,
   ): void {
     const L = IMAGE_LAYOUT
-    drawCard(ctx, x, y, width, L.seasonCardHeight, L.rowRadius, { shadow: true })
+    drawCard(ctx, x, y, width, height, L.rowRadius, { shadow: true })
 
     const inner = L.seasonPadding
     const coverWidth = width - inner * 2
@@ -889,6 +968,8 @@ export class Renderer {
       drawCoverPlaceholder(ctx, item.name, coverX, coverY, coverWidth, coverHeight, 6)
     }
 
+    this.drawSubscribedBadge(ctx, item, coverX + coverWidth - 5, coverY + coverHeight - 5, width)
+
     const textWidth = coverWidth
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
@@ -896,19 +977,23 @@ export class Renderer {
     // 标题固定两行占位，长短标题的后续行因此落在同一基线上
     ctx.font = font(FONT_SIZE.gridTitle, true)
     ctx.fillStyle = THEME.title
-    const lines = this.wrapText(ctx, item.name, textWidth, L.seasonTitleLines)
-    let cursor = coverY + coverHeight + L.seasonTitleLineHeight / 2 + 2
-    for (let index = 0; index < L.seasonTitleLines; index++) {
-      if (lines[index]) ctx.fillText(lines[index], centreX, cursor)
-      cursor += L.seasonTitleLineHeight
-    }
-    cursor += 1
+    const lines = wrapText(ctx, item.name, textWidth, L.seasonTitleLines)
+    const titleTop = coverY + coverHeight + 5
+    const offset = (L.seasonTitleLines - lines.length) * L.seasonTitleLineHeight / 2
+    lines.forEach((line, index) => {
+      drawTitle(ctx, line, centreX, titleTop + offset + (index + 0.5) * L.seasonTitleLineHeight)
+    })
+    let cursor = titleTop + L.seasonTitleLines * L.seasonTitleLineHeight + 2
 
     // 首播时间：概览里读者最关心「什么时候开播」，用强调色
-    if (item.airLabel) {
+    const premiere = this.premiereLabel(item)
+    if (premiere) {
       ctx.font = font(FONT_SIZE.gridMeta)
       ctx.fillStyle = THEME.accent
-      ctx.fillText(fitText(ctx, item.airLabel, textWidth), centreX, cursor + L.gridMetaLineHeight / 2)
+      const compact = [this.formatDateLabel(item.date), premiere.match(/\d{1,2}:\d{2}/)?.[0]].filter(Boolean).join(' ')
+      const label = ctx.measureText(premiere).width > textWidth && compact
+        ? airingLabel(item, this.messages, compact) : premiere
+      drawClock(ctx, label, centreX, cursor + L.gridMetaLineHeight / 2)
     }
     cursor += L.gridMetaLineHeight
 
@@ -921,47 +1006,17 @@ export class Renderer {
     }
     cursor += L.gridMetaLineHeight
 
-    // 评分放最下一行
+    // 评分始终居中。订阅标记已放在封面内，不参与文字排版。
     const score = this.scoreText(item)
-    if (score) {
-      ctx.fillStyle = THEME.score
-      ctx.font = font(FONT_SIZE.gridMeta + 1, true)
-      ctx.fillText(score, centreX, cursor + L.gridMetaLineHeight / 2)
+    const baseline = cursor + L.gridMetaLineHeight / 2
+    const showScore = this.config.output.showScore
+    if (showScore) {
+      ctx.textAlign = 'center'
+      ctx.fillStyle = score ? THEME.score : THEME.muted
+      ctx.font = font(score ? FONT_SIZE.gridMeta + 1 : FONT_SIZE.gridMeta, !!score)
+      ctx.fillText(score || this.messages.unrated, centreX, baseline)
     }
-
     ctx.textAlign = 'left'
-    this.drawSubscribedBadge(ctx, item, x + width - 6, y + 6, width)
-  }
-
-  /**
-   * 按像素宽度把标题折成最多 `maxLines` 行，放不下时在最后一行补省略号。
-   * 中文没有词边界，按字符逐个累加即可。
-   */
-  private wrapText(ctx: SKRSContext2D, text: string, maxWidth: number, maxLines: number): string[] {
-    const value = (text ?? '').trim()
-    if (!value || maxWidth <= 0 || maxLines < 1) return []
-    if (ctx.measureText(value).width <= maxWidth) return [value]
-
-    const lines: string[] = []
-    let cursor = 0
-    while (cursor < value.length && lines.length < maxLines) {
-      const isLast = lines.length === maxLines - 1
-      // 最后一行要留出省略号的位置
-      const budget = isLast ? maxWidth - ctx.measureText('…').width : maxWidth
-      let line = ''
-      while (cursor < value.length) {
-        const next = line + value[cursor]
-        if (line && ctx.measureText(next).width > budget) break
-        line = next
-        cursor++
-      }
-      lines.push(line)
-    }
-
-    if (cursor < value.length && lines.length) {
-      lines[lines.length - 1] = `${lines[lines.length - 1]}…`
-    }
-    return lines
   }
 
   // #endregion
@@ -986,7 +1041,7 @@ export class Renderer {
     ctx.textBaseline = 'middle'
     ctx.fillStyle = THEME.title
     ctx.font = font(FONT_SIZE.title, true)
-    const titleWidth = narrow ? width - textLeft - L.padding : width - textLeft - 320
+    const titleWidth = width - textLeft - L.padding - (narrow ? 0 : 544)
     ctx.fillText(fitText(ctx, payload.header, titleWidth), textLeft, top + 19)
 
     // 标题本身通常已经带了日期，副标题只在季表这类需要补充区间的版面才出现
@@ -1001,7 +1056,7 @@ export class Renderer {
       ctx.fillStyle = THEME.muted
       ctx.font = font(FONT_SIZE.itemMeta)
       const line = payload.summary ? `${payload.summary} · ${notice}` : notice
-      ctx.fillText(fitText(ctx, line, width - textLeft - L.padding), textLeft, top + 74)
+      ctx.fillText(fitText(ctx, line, width - textLeft - L.padding), textLeft, top + (subtitle ? 74 : 55))
     } else {
       ctx.textAlign = 'right'
       ctx.fillStyle = THEME.body
@@ -1027,7 +1082,12 @@ export class Renderer {
     ctx.textBaseline = 'middle'
     ctx.fillStyle = THEME.muted
     ctx.font = font(FONT_SIZE.footer)
-    ctx.fillText(fitText(ctx, payload.footer, width - L.padding * 2), L.padding, height - L.footerHeight / 2 - 4)
+    const y = height - L.footerHeight / 2 - 4
+    const stamp = this.messages.generatedAt(formatMoment(Date.now(), this.config.timeZone, this.messages.weekdayNames))
+    const available = width - L.padding * 2 - ctx.measureText(stamp).width - 16
+    ctx.fillText(fitText(ctx, payload.footer, available), L.padding, y)
+    ctx.textAlign = 'right'
+    ctx.fillText(stamp, width - L.padding, y)
   }
 
   /**
@@ -1061,8 +1121,9 @@ export class Renderer {
   /** 周历表列头的日期，例如 `9/23 周三` */
   private dayHeadline(group: DigestGroup): string {
     const date = group.date ? this.formatDateLabel(group.date) : ''
-    const weekday = this.messages.weekdayNames[group.weekday ?? 0] ?? ''
-    return [date, weekday].filter(Boolean).join(' ')
+    const day = group.weekday ?? new Date(group.date ?? '').getUTCDay()
+    const weekday = this.messages.weekdayNames[day] ?? ''
+    return [date, weekday].filter(Boolean).join(' ') || group.label
   }
 
   /** 把 `YYYY-MM-DD` 格式化为 `M/D` */

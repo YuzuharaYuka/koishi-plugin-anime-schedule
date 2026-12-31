@@ -20,6 +20,9 @@ export type TitleStyle = 'localized' | 'original' | 'both'
 
 /** 数据库里的频道推送开关 */
 export interface AnimeChannel {
+  preferences?: string
+  /** 修改时间时，已错过的当日推送不补发 */
+  skipDates?: string
   id: number
   platform: string
   channelId: string
@@ -55,6 +58,7 @@ export interface AnimeDispatch {
   dedupeKey: string
   /** 记录产生的时间戳，用于过期清理 */
   dispatchedAt: number
+  pending: boolean
 }
 
 declare module 'koishi' {
@@ -168,6 +172,8 @@ export interface DigestItem {
   date: string
   /** 本地时区下的播出时刻 `HH:mm` */
   time: string
+  /** 未标注时表示有明确的排期记录。 */
+  timeStatus?: 'estimated' | 'pending'
   /** 集数：首次播出为 1，之后按周期递推 */
   episodeCount: number
   /** 集数文本，例如 `#5` */

@@ -77,18 +77,18 @@ export function isTimeoutError(error: unknown, name = errorName(error), detail =
 export function formatNetworkError(error: unknown): string {
   const name = errorName(error)
   const status = errorStatus(error)
-  if (status === 429) return '请求过于频繁，站点已触发限流，请稍后再试。'
-  if (status === 403) return '站点拒绝了本次请求 (可能触发了风控)，请稍后再试。'
+  if (status === 429) return '请求过于频繁，请稍后重试。'
+  if (status === 403) return '数据源拒绝访问，请稍后重试。'
   if (status === 404) return '站点上不存在该资源，请检查输入。'
   if (status && status >= 500) return '站点服务器暂时不可用，请稍后再试。'
   const detail = errorMessage(error)
   if (isTimeoutError(error, name, detail)) {
-    return '请求超时，请检查网络或代理配置后重试。'
+    return '请求超时，请稍后重试。'
   }
   if (/ECONNRESET|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|socket hang up|other side closed|UND_ERR/i.test(detail)) {
-    return '网络连接失败，若站点需要代理请在插件配置中设置。'
+    return '无法连接数据源，请稍后重试。'
   }
-  return `请求失败: ${detail}`
+  return '请稍后重试。若仍失败，请联系管理员。'
 }
 
 /** 按显示宽度截断文本，超出部分用省略号补齐 */
@@ -130,14 +130,14 @@ export function sanitizeUrl(raw: string): string {
   }
 }
 
-/**
- * 打开调试日志。
- *
- * 调试输出走 `logger.debug`，级别不够时会被直接丢掉，因此开启时把该 logger 的级别提到 3。
- * 只抬高、不压低：关闭时若用户自己在控制台设过更细的级别，不该被我们改掉。
- */
-export function setupDebug(enabled: boolean, logger: Logger): void {
-  if (enabled) logger.level = 3
+// 卸载时只恢复插件主动提高的日志级别，保留管理员后续调整。
+export function setupDebug(enabled: boolean, logger: Logger) {
+  const previous = logger.level
+  if (!enabled || previous >= 3) return () => {}
+  logger.level = 3
+  return () => {
+    if (logger.level === 3) logger.level = previous
+  }
 }
 
 /** 把毫秒数限制在给定区间内 */

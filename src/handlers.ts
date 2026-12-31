@@ -1,3 +1,8 @@
+import { foldTitle } from './utils/fold'
+import { commitBatch, parseId, resolveBatch } from './services/batch'
+import { kinds, effective, preferences, timeLines, noticeLines } from './services/preferences'
+import { modeLine } from './settings'
+import type { Scheduler } from './services/scheduler'
 import { Context, h, Logger, Session } from 'koishi'
 import { DIGEST_LABELS, RESPONSES, getMessages } from './constants'
 import type { Config } from './config'
@@ -7,7 +12,7 @@ import { INFO_FETCH_CONCURRENCY, type InfoService, type SubjectInfo } from './se
 import { sendTextDigest } from './services/dispatch'
 import { toRenderPayload, type Renderer } from './render/image'
 import { renderInfoText, renderSearchText } from './render/text'
-import { formatDate, getDayStartMs, getLocalWeekday, getSeasonStartMonth, today } from './utils/time'
+import { addDays, getDayStartMs, getLocalWeekday, getSeasonStartMonth, today } from './utils/time'
 import { clamp, formatNetworkError, mapLimit, truncate } from './utils'
 
 const KIND_ALIASES: Record<string, DigestKind> = {
@@ -19,14 +24,17 @@ const KIND_ALIASES: Record<string, DigestKind> = {
   今晚: 'night',
   late: 'night',
   weekly: 'weekly',
+  每周: 'weekly',
   本周: 'weekly',
   week: 'weekly',
   season: 'season',
+  季度: 'season',
   本季: 'season',
 }
 
 /** 指令层依赖集合 */
 export interface HandlerContext {
+  scheduler: Scheduler
   ctx: Context
   config: Config
   logger: Logger
@@ -42,11 +50,10 @@ const BGM_TID = /^bgm:(\d+)$/
 /** 用户直接给出的 Bangumi 条目 ID */
 const BGM_ID = /^\d+$/
 
-/** `anime.status` 里显示推送时刻用的星期名，与配置页的下拉选项一致 */
-const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+type SearchPick = Pick<DigestItem, 'tid' | 'bgmId'>
 
 /** 一次检索的结果，供 `anime.sub <序号>` 复用 */
-const searchCache = new Map<string, { at: number; items: DigestItem[] }>()
+const searchCache = new Map<string, { at: number; items: SearchPick[] }>()
 const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000
 const SEARCH_CACHE_MAX = 500
 
@@ -54,7 +61,7 @@ function cacheKey(session: Session): string {
   return `${platformOf(session)}:${channelOf(session)}:${session.userId}`
 }
 
-function readSearchCache(session: Session): DigestItem[] {
+function readSearchCache(session: Session): SearchPick[] {
   const key = cacheKey(session)
   const cached = searchCache.get(key)
   if (!cached) return []
@@ -65,7 +72,7 @@ function readSearchCache(session: Session): DigestItem[] {
   return cached.items
 }
 
-function writeSearchCache(session: Session, items: DigestItem[]): void {
+function writeSearchCache(session: Session, items: SearchPick[]): void {
   searchCache.set(cacheKey(session), { at: Date.now(), items })
   if (searchCache.size > SEARCH_CACHE_MAX) {
     const oldest = [...searchCache.entries()].sort((a, b) => a[1].at - b[1].at).slice(0, 200)
@@ -134,26 +141,26 @@ function subscribedOf(deps: HandlerContext, session: Session): Promise<Set<strin
 }
 
 /** 手动查看当日更新表，`offset` 为相对今天的日期偏移 */
-export async function commandToday(deps: HandlerContext, session: Session, offset = 0): Promise<void> {
+export async function commandToday(deps: HandlerContext, session: Session, offset = 0, only = false): Promise<void> {
   await withProgress(deps, session, 'anime.today', async () => {
     const subscribed = await subscribedOf(deps, session)
-    await replyDigest(deps, session, await deps.digest.buildDaily(offset, subscribed))
+    await replyDigest(deps, session, await deps.digest.buildDaily(offset, subscribed, Date.now(), only))
   })
 }
 
 /** 手动查看今晚深夜档 */
-export async function commandNight(deps: HandlerContext, session: Session): Promise<void> {
+export async function commandNight(deps: HandlerContext, session: Session, only = false): Promise<void> {
   await withProgress(deps, session, 'anime.night', async () => {
     const subscribed = await subscribedOf(deps, session)
-    await replyDigest(deps, session, await deps.digest.buildNight(subscribed))
+    await replyDigest(deps, session, await deps.digest.buildNight(subscribed, Date.now(), only))
   })
 }
 
 /** 手动查看本周更新表 */
-export async function commandWeekly(deps: HandlerContext, session: Session): Promise<void> {
+export async function commandWeekly(deps: HandlerContext, session: Session, only = false): Promise<void> {
   await withProgress(deps, session, 'anime.week', async () => {
     const subscribed = await subscribedOf(deps, session)
-    await replyDigest(deps, session, await deps.digest.buildWeekly(subscribed))
+    await replyDigest(deps, session, await deps.digest.buildWeekly(subscribed, Date.now(), only))
   })
 }
 
@@ -166,6 +173,7 @@ export async function commandSeason(
   session: Session,
   target?: string,
   offsetOption?: number,
+  only = false,
 ): Promise<string | h | void> {
   const { digest } = deps
   // 相对偏移必须用 `-o` 传：`anime.season -1` 里的 `-1` 会被 CLI 当成选项，位置参数收不到
@@ -184,7 +192,7 @@ export async function commandSeason(
   }
   await withProgress(deps, session, 'anime.season', async () => {
     const subscribed = await subscribedOf(deps, session)
-    await replyDigest(deps, session, await digest.buildSeason(offset ?? 0, subscribed))
+    await replyDigest(deps, session, await digest.buildSeason(offset ?? 0, subscribed, Date.now(), only))
   })
 }
 
@@ -228,7 +236,7 @@ function parseSeasonTarget(raw: string | undefined, timeZone: string): SeasonTar
     return { offset: seasonOffsetOf(year, getSeasonStartMonth(month), timeZone) }
   }
 
-  return { error: h.text(`无法识别的季度: ${text}，可用 \`2025-04\`、\`25春\` 或偏移量（如 \`-1\`）。`) }
+  return { error: h.text(`无法识别季度“${text}”。请发送「本季新番 2026-07」或「本季新番 26夏」。`) }
 }
 
 /** `25` → `2025`（两位年份按 2000 年后解释） */
@@ -254,7 +262,9 @@ export async function commandPush(deps: HandlerContext, session: Session, kindTe
   const kind = KIND_ALIASES[(kindText ?? '').trim().toLowerCase()]
   if (!kind) return RESPONSES.invalidDigest(kindText ?? '')
   await withProgress(deps, session, 'anime.push', async () => {
-    await replyDigest(deps, session, await deps.digest.build(kind, platformOf(session), channelOf(session)))
+    const channel = await deps.digest.getChannel(platformOf(session), channelOf(session))
+    const only = effective(deps.config, preferences(channel)).mode === 'subscribed'
+    await replyDigest(deps, session, await deps.digest.build(kind, platformOf(session), channelOf(session), Date.now(), only))
   })
 }
 
@@ -270,7 +280,7 @@ export async function commandSearch(
   if (!query) return '请输入要搜索的关键词。'
   const limit = clamp(options.limit ?? 10, 1, 50)
 
-  await session.send(h('quote', { id: session.messageId }) + h.escape(`正在搜索 "${query}"...`))
+  await session.send(h('quote', { id: session.messageId }) + h.escape(`正在搜索“${query}”…`))
 
   try {
     // 索引层是本地数据，检索不产生任何网络请求
@@ -304,7 +314,7 @@ export async function commandInfo(
   target: string,
 ): Promise<string | h | void> {
   const raw = (target ?? '').trim()
-  if (!raw) return '用法: anime.info <Bangumi 条目 ID / 搜索结果序号 / 标题关键词>'
+  if (!raw) return '发送「番剧详情 作品名」，也可使用 ID 或搜索序号。'
 
   // ── 唯一一部：条目 ID / 搜索结果序号 ──
   const id = resolveInfoId(deps, session, raw)
@@ -351,7 +361,7 @@ export async function commandInfo(
     if (!canForward) {
       // 不能平铺多张卡，只发首张并提示其余数量
       await session.send(details[0])
-      return h.text(`另有 ${details.length - 1} 部，用 \`anime.search ${keyword}\` 查看全部，或 \`anime.info <ID>\` 单独查看。`)
+      return h.text(`另有 ${details.length - 1} 部，发送「番剧搜索 ${keyword}」查看全部，或用「番剧详情 ID」单独查看。`)
     }
     return h('figure', [...details])
   } catch (error) {
@@ -377,10 +387,10 @@ function resolveInfoId(deps: HandlerContext, session: Session, raw: string): num
 
 /** 查询并发送单部作品的详情卡 */
 async function sendInfoDetail(deps: HandlerContext, session: Session, bgmId: number): Promise<string | h> {
-  await session.send(h('quote', { id: session.messageId }) + `正在查询 ID:${bgmId}...`)
+  await session.send(h('quote', { id: session.messageId }) + `正在查询番剧详情（ID ${bgmId}）…`)
   try {
     const subscribed = await isSubscribed(deps, session, `bgm:${bgmId}`)
-    const detail = await deps.info.fetch(bgmId, subscribed)
+    const detail = await deps.info.fetch(bgmId, subscribed, deps.digest.index.bySubjectId(bgmId)?.aniListId)
     if (!detail) return RESPONSES.notFound
     deps.logger.debug('[command] anime.info ID 命中: %d', bgmId)
     return (await renderInfoNode(deps, detail)) ?? h.text(renderInfoText(detail, deps.config))
@@ -392,6 +402,18 @@ async function sendInfoDetail(deps: HandlerContext, session: Session, bgmId: num
 
 /** 出图，失败时退回文本；两者都不可用时返回 `null` */
 async function renderInfoNode(deps: HandlerContext, detail: SubjectInfo): Promise<h | null> {
+  if (!detail.nextEpisode && detail.bgmId && (detail.status === 'airing' || detail.status === 'upcoming')) {
+    const entry = deps.digest.index.bySubjectId(detail.bgmId)
+    if (entry?.recurring && entry.broadcastMs && entry.periodDays && entry.periodDays > 0) {
+      const period = entry.periodDays * 86400000
+      const step = Math.max(0, Math.ceil((Date.now() - entry.broadcastMs) / period))
+      const atMs = entry.broadcastMs + step * period
+      if ((!entry.endMs || atMs <= entry.endMs) && (!detail.totalEpisodes || step < detail.totalEpisodes)
+        && (detail.airedEpisodes === step || (step === 0 && detail.status === 'upcoming'))) {
+        detail.nextEpisode = { label: deps.info.formatMoment(atMs), atMs, episode: step + 1, estimated: true }
+      }
+    }
+  }
   if (deps.config.output.format !== 'image') return h.text(renderInfoText(detail, deps.config))
   try {
     const buffer = await deps.renderer.renderInfo(detail)
@@ -461,53 +483,64 @@ export async function commandSubList(deps: HandlerContext, session: Session): Pr
       } else {
         status = '暂无排期'
       }
-      return `${index + 1}. [ID:${id}] ${truncate(name, 50)}\n    ${status}`
+      return `${index + 1}. ${truncate(name, 50)}  ID:${id}\n    ${status}`
     })
-    return h.text([`本会话订阅的番剧 (${rows.length} 部):`, ...lines].join('\n'))
+    return h.text([`订阅列表  共 ${rows.length} 部`, ...lines].join('\n'))
   } catch (error) {
     deps.logger.warn('[command] 读取订阅列表失败:', error)
     return RESPONSES.databaseFailed
   }
 }
 
-/**
- * 订阅一部作品：参数可以是 Bangumi 条目 ID（`253104`，即季表卡片上的 `ID:253104`），
- * 也可以是 `anime.search` 结果里的序号。
- */
-export async function commandSubAdd(deps: HandlerContext, session: Session, target: string): Promise<string | h | void> {
-  const { config, digest } = deps
-  const raw = (target ?? '').trim()
-  if (!raw) return '请提供要订阅的作品 ID 或搜索结果中的序号。'
-  const numeric = BGM_ID.test(raw)
-  if (!numeric && !BGM_TID.test(raw)) return RESPONSES.invalidTid(raw)
-
+export async function commandSubAdd(deps: HandlerContext, session: Session, target: string): Promise<string | h> {
+  const raw = target.trim()
+  if (!raw) return '用法示例\n番剧订阅 葬送的芙莉莲\n番剧订阅 400602 425909\n多个标题用逗号分隔。'
+  // 仅纯代码列表按空白切分，保留英文标题内的空格和季数。
+  const parts = (raw.match(/《[^》]+》|[^,，、;；\n《]+/g) ?? []).map(s => s.trim()).filter(Boolean).flatMap(part => {
+    const words = part.split(/\s+/)
+    return words.every(word => parseId(word)) ? words : [part]
+  })
+  if (!parts.length || parts.length > 100) return '每次可订阅 1 至 100 部作品。'
+  const ids: string[] = []
+  const choices: SearchPick[] = []
+  const notes: string[] = []
   try {
-    const cached = readSearchCache(session)
-    // 纯数字优先按「搜索结果序号」解释（先搜索再 `anime.sub 1`）；序号越界或无搜索结果时当作 Bangumi 条目 ID
-    const picked = numeric ? cached[Number(raw) - 1] : cached.find((item) => item.tid === `bgm:${raw}`)
-    const tid = picked?.tid ?? (numeric ? `bgm:${raw}` : raw)
-    if (!BGM_TID.test(tid)) return RESPONSES.invalidTid(raw)
-
-    // 索引层是权威来源：既能给出名称，也能确认这部作品确实存在
-    const titleText = await digest.resolveSubscriptionName(tid)
-    if (!titleText) return RESPONSES.notFound
-
-    const subscriptions = await digest.listSubscriptions(platformOf(session), channelOf(session))
-    if (subscriptions.some((row) => row.tid === tid)) {
-      deps.logger.debug('[command] anime.sub 重复订阅')
-      return RESPONSES.alreadySubscribed(titleText)
+    await deps.digest.index.ensure()
+    for (const part of parts) {
+      if (/^(?:bgm:|id[:：]|\d+$)/i.test(part)) {
+        const pick = parts.length === 1 && BGM_ID.test(part) && readSearchCache(session)[Number(part) - 1]
+        ids.push(pick ? pick.tid : part)
+        continue
+      }
+      const query = part.replace(/^《(.+)》$/, '$1')
+      const folded = foldTitle(query)
+      const matches = deps.digest.index.search(query, 0).filter(item => item.bangumiId !== null)
+      const named = matches.map(item => ({ item, names: [item.title, item.zhHans, item.zhHant, item.en].filter(Boolean) }))
+      const exact = named.filter(({ names }) => names.includes(query))
+      const normalized = named.filter(({ names }) => names.some(name => foldTitle(name) === folded))
+      const best = exact.length ? exact : normalized.length ? normalized : named
+      const found = [...new Map(best.map(({ item }) => [item.bangumiId, item])).values()]
+      if (found.length === 1) ids.push(String(found[0].bangumiId))
+      else if (!found.length) notes.push('未找到  ' + truncate(part, 50))
+      else {
+        notes.push('有多个匹配  ' + truncate(part, 50))
+        for (const item of found.slice(0, Math.min(5, 15 - choices.length))) {
+          choices.push({ tid: 'bgm:' + item.bangumiId, bgmId: item.bangumiId })
+          const year = item.beginMs ? new Date(item.beginMs).getUTCFullYear() : ''
+          notes.push(`${choices.length}. ${truncate(item.zhHans || item.title, 44)}  ${year}  ID:${item.bangumiId}`)
+        }
+      }
     }
-
-    const limit = config.range.maxPerChannel
-    // 上限为 0 表示不限制订阅数量
-    if (limit > 0 && subscriptions.length >= limit) {
-      deps.logger.debug('[command] anime.sub 达到上限: %d', limit)
-      return RESPONSES.subscribeLimit(limit)
+    if (choices.length) {
+      if (choices.length >= 15) notes.push('候选较多，可用「番剧搜索 标题」缩小范围。')
+      writeSearchCache(session, choices)
+      notes.push('10 分钟内发送「番剧订阅 序号」选择，例如「番剧订阅 1」。')
     }
-
-    await digest.addSubscription(platformOf(session), channelOf(session), tid, titleText)
-    deps.logger.debug('[command] anime.sub 完成: %s', tid)
-    return h.text(`已订阅 ${titleText}，开播前会推送提醒。\n使用 \`anime.list\` 查看全部订阅。`)
+    if (ids.length) {
+      const batch = resolveBatch(deps, ids)
+      notes.unshift(await commitBatch(deps, session, batch, undefined, true))
+    }
+    return h.text(notes.join('\n'))
   } catch (error) {
     deps.logger.warn('[command] 订阅失败:', error)
     return RESPONSES.subscribeFailed
@@ -541,7 +574,7 @@ export async function commandSubRemove(deps: HandlerContext, session: Session, t
 
     await digest.removeSubscriptions(platformOf(session), channelOf(session), [picked.tid])
     deps.logger.debug('[command] anime.remove 完成: %s', picked.tid)
-    return h.text(`已取消订阅 ${picked.title || picked.tid}。`)
+    return h.text(`已取消订阅《${picked.title || picked.tid}》。`)
   } catch (error) {
     deps.logger.warn('[command] 取消订阅失败:', error)
     return RESPONSES.databaseFailed
@@ -571,8 +604,9 @@ export async function commandNext(deps: HandlerContext, session: Session, daysTe
     const rows = await digest.listSubscriptions(platformOf(session), channelOf(session))
     if (!rows.length) return RESPONSES.noSubscription
 
-    const airings = await digest.upcomingAirings(rows.map((row) => row.tid), days)
-    if (!airings.length) return `未来 ${days} 天内订阅的作品没有播出计划。`
+    const now = Date.now()
+    const airings = (await digest.upcomingAirings(rows.map((row) => row.tid), days, now)).filter(item => item.atMs > now)
+    if (!airings.length) return `已订阅的作品在未来 ${days} 天内暂无排期。`
     deps.logger.debug('[command] anime.next: %d 天 / %d 场', days, airings.length)
 
     const messages = getMessages(config.locale)
@@ -589,7 +623,7 @@ export async function commandNext(deps: HandlerContext, session: Session, daysTe
       lines.push(`${episode ? `${item.time} ${episode}` : item.time}\n  ${truncate(item.name, 60)}`)
     }
 
-    return h.text([`未来 ${days} 天内订阅作品的播出计划:`, ...lines].join('\n'))
+    return h.text([`追番计划  未来 ${days} 天`, ...lines].join('\n'))
   } catch (error) {
     deps.logger.warn('[command] 查询订阅计划失败:', error)
     return `查询失败。${formatNetworkError(error)}`
@@ -656,11 +690,18 @@ async function togglePush(
               : { dailyEnabled: enabled, nightEnabled: enabled, weeklyEnabled: enabled, seasonEnabled: enabled },
     )
 
+    deps.scheduler.invalidate()
     const scope = kind ? DIGEST_LABELS[kind] : '全部定时推送'
     deps.logger.debug('[command] anime.on/off: %s %s', scope, enabled ? '开' : '关')
-    return enabled
-      ? `已开启本会话的${scope}。\n推送时刻: ${describeTimes(config)} (${config.timeZone})`
-      : `已关闭本会话的${scope}。`
+    if (!enabled) return `已关闭${scope}。订阅提醒不受影响。`
+    const lines = timeLines(config, await digest.getChannel(platformOf(session), channelId))
+    const selected = kinds.filter(key => !kind || key === kind)
+    const blocked = selected.some(key => !config.push[`${key}Enabled`])
+    return [
+      `${blocked ? '已保存推送设置' : '已开启' + scope}（${config.timeZone}）`,
+      ...selected.map(key => lines[kinds.indexOf(key)]),
+      ...(blocked ? ['全局关闭的项目需在控制台开启总开关。'] : []),
+    ].join('\n')
   } catch (error) {
     deps.logger.warn('[command] 更新推送开关失败:', error)
     return RESPONSES.databaseFailed
@@ -668,7 +709,7 @@ async function togglePush(
 }
 
 /** 查看本会话的推送状态 */
-export async function commandStatus(deps: HandlerContext, session: Session): Promise<string | void> {
+export async function commandStatus(deps: HandlerContext, session: Session, verbose = false): Promise<string | void> {
   const { ctx, config, digest } = deps
   const channelId = channelOf(session)
   if (!channelId) return RESPONSES.needSession
@@ -676,46 +717,46 @@ export async function commandStatus(deps: HandlerContext, session: Session): Pro
   try {
     const channel = await digest.getChannel(platformOf(session), channelId)
     const subscriptions = await digest.listSubscriptions(platformOf(session), channelId)
-    const dayStart = getDayStartMs(today(digest.timeZone), digest.timeZone)
+    const date = today(digest.timeZone)
+    const dayStart = getDayStartMs(date, digest.timeZone)
+    const tomorrow = getDayStartMs(addDays(date, 1, digest.timeZone), digest.timeZone)
     // 只取今天的记录；以前是全量取回再在内存里过滤，推送记录攒久后会越来越慢
     const dispatches = await ctx.database.get('anime_dispatch', {
       platform: platformOf(session),
       channelId,
-      dispatchedAt: { $gte: dayStart, $lt: dayStart + 86400000 },
+      pending: false,
+      dispatchedAt: { $gte: dayStart, $lt: tomorrow },
     })
     const formatText = config.output.format === 'image'
       ? `图片 (${config.output.layout === 'list' ? '卡片列表' : '时间表'})`
       : `纯文本${config.output.useForward ? ' (合并转发)' : ''}`
     deps.logger.debug('[command] anime.status: %d 部订阅 / %d 条推送记录', subscriptions.length, dispatches.length)
 
-    return [
-      `时区: ${config.timeZone} (当前 ${formatDate(Date.now(), config.timeZone)})`,
-      `推送形态: ${formatText}`,
-      `本地化: ${digest.localizer.enabled ? `已开启 (${config.localize.titleStyle})` : '已关闭'}`,
+    const diagnostics = verbose ? [
+      `发送格式  ${formatText}`,
+      `本地化  ${digest.localizer.enabled ? `已开启 (${config.localize.titleStyle})` : '已关闭'}`,
       // 用索引层的真实来源而非写死：`bangumi-data` 取不到时会退化为远程拉取，状态页正是用来诊断这种情况的
-      `数据来源: ${describeIndexSource(digest.index.source)} (${digest.index.size} 部) / Bangumi`,
-      `数据刷新: ${config.advanced.dataRefreshHours > 0 ? `每 ${config.advanced.dataRefreshHours} 小时` : '关闭'}`,
-      `推送时刻: ${describeTimes(config)}`,
-      `开关状态: 每日 ${channel?.dailyEnabled ? '开' : '关'} / 深夜档 ${channel?.nightEnabled ? '开' : '关'} / 本周 ${channel?.weeklyEnabled ? '开' : '关'} / 本季 ${channel?.seasonEnabled ? '开' : '关'}`,
-      `订阅番剧: ${subscriptions.length} 部${config.range.maxPerChannel > 0 ? ` (上限 ${config.range.maxPerChannel})` : ''}`,
-      `开播提醒: ${config.push.updateReminderEnabled ? `开，提前 ${config.schedule.updateLookaheadMinutes} 分钟` : '关'}`,
+      `数据来源  ${describeIndexSource(digest.index.source)} (${digest.index.size} 部) / Bangumi / AniList`,
+      `索引刷新  ${config.advanced.dataRefreshHours > 0 ? `每 ${config.advanced.dataRefreshHours} 小时` : '关闭'}`,
+    ] : []
+    return [
+      `定时推送（${date}，${config.timeZone}）`,
+      ...timeLines(config, channel, new Set(dispatches.map(row => row.digestKind))),
+      modeLine(deps, preferences(channel)),
+      `订阅番剧  ${subscriptions.length} 部${config.range.maxPerChannel > 0 ? ` (上限 ${config.range.maxPerChannel})` : ''}`,
+      '',
+      '订阅提醒',
+      ...noticeLines(config, preferences(channel)),
+      '',
       // 按记录时间统计：`sub`（开播提醒）的去重键里带的是时刻而不是日期，不能靠键判断
-      `今日推送记录: ${dispatches.length} 条`,
+      `今日推送  ${dispatches.length} 条`,
+      ...diagnostics,
+      '发送「番剧帮助」查看指令。',
     ].join('\n')
   } catch (error) {
     deps.logger.warn('[command] 查询状态失败:', error)
     return RESPONSES.databaseFailed
   }
-}
-
-function describeTimes(config: Config): string {
-  const weekday = WEEKDAY_NAMES[config.schedule.weeklyWeekday] ?? '周一'
-  const parts: string[] = []
-  if (config.push.dailyEnabled) parts.push(`每日 ${config.schedule.dailyTime}`)
-  if (config.push.nightEnabled) parts.push(`深夜档 ${config.schedule.nightTime}`)
-  if (config.push.weeklyEnabled) parts.push(`${weekday} ${config.schedule.weeklyTime}`)
-  if (config.push.seasonEnabled) parts.push(`季度首日 ${config.schedule.seasonTime}`)
-  return parts.join(' / ') || '未启用'
 }
 
 // #endregion
@@ -727,13 +768,13 @@ async function withProgress(
   name: string,
   task: () => Promise<void>,
 ): Promise<void> {
-  await session.send(h('quote', { id: session.messageId }) + '正在获取番组数据...')
+  await session.send(h('quote', { id: session.messageId }) + '正在查询番剧排期…')
   const started = Date.now()
   try {
     await task()
     deps.logger.debug('[command] %s 完成 (%dms)', name, Date.now() - started)
   } catch (error) {
     deps.logger.warn('[command] %s 失败 (%dms)', name, Date.now() - started, error)
-    await session.send(`获取番组数据失败。${formatNetworkError(error)}`)
+    await session.send(`排期查询失败。${formatNetworkError(error)}`)
   }
 }

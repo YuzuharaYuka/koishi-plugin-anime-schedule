@@ -34,70 +34,55 @@ export async function sendTextDigest(
   return buildForward(config, digest)
 }
 
-/**
- * 推送去重。`anime_dispatch` 的 `(platform, channelId, digestKind, dedupeKey)` 唯一，抢到记录
- * 才算「本次推送归我发」。
- *
- * 不能只做 `upsert`：唯一键被命中时数据库只更新既有行，于是每次调用都会「成功」，重启或重复
- * 调度就会重发。因此先查后写，并用按 key 串行的队列避免同进程内的并发插队。
- */
-export class DispatchGuard {
-  private readonly queues = new Map<string, Promise<unknown>>()
+/** 未完成的发送超过五分钟后允许重新抢占，旧发送者只能修改自己的记录。 */
+const LEASE_MS = 5 * 60_000
 
+export class DispatchGuard {
   constructor(
     private ctx: Context,
     private logger: Logger,
   ) {}
 
-  private async has(platform: string, channelId: string, kind: DigestKind, key: string): Promise<boolean> {
-    const rows = await this.ctx.database.get('anime_dispatch', {
-      platform,
-      channelId,
-      digestKind: kind,
-      dedupeKey: key,
-    })
-    return rows.length > 0
-  }
-
-  /** 抢占一条记录，返回是否抢到 */
-  reserve(platform: string, channelId: string, kind: DigestKind, key: string): Promise<boolean> {
-    const queueKey = `${platform}:${channelId}:${kind}:${key}`
-    const previous = this.queues.get(queueKey) ?? Promise.resolve()
-    const task = previous
-      .catch(() => undefined)
-      .then(() => this.claim(platform, channelId, kind, key))
-    this.queues.set(queueKey, task)
-    void task.catch(() => undefined).finally(() => {
-      if (this.queues.get(queueKey) === task) this.queues.delete(queueKey)
-    })
-    return task
-  }
-
-  private async claim(platform: string, channelId: string, kind: DigestKind, key: string): Promise<boolean> {
+  /** 唯一索引仲裁并发插入。仅已确认发送的记录返回 null，其他错误由调度器重试。 */
+  async reserve(platform: string, channelId: string, digestKind: DigestKind, dedupeKey: string): Promise<number | null> {
+    const key = { platform, channelId, digestKind, dedupeKey }
+    const [row] = await this.ctx.database.get('anime_dispatch', key)
+    if (row) {
+      if (!row.pending) return null
+      if (Date.now() - row.dispatchedAt < LEASE_MS) throw new Error('其他发送任务正在处理')
+      await this.ctx.database.remove('anime_dispatch', { id: row.id, pending: true })
+      // 删除前原任务可能已完成。
+      const [current] = await this.ctx.database.get('anime_dispatch', key)
+      if (current && !current.pending) return null
+    }
     try {
-      if (await this.has(platform, channelId, kind, key)) return false
-      await this.ctx.database.upsert('anime_dispatch', [{
-        platform,
-        channelId,
-        digestKind: kind,
-        dedupeKey: key,
-        dispatchedAt: Date.now(),
-      }], ['platform', 'channelId', 'digestKind', 'dedupeKey'])
-      return true
+      const claim = await this.ctx.database.create('anime_dispatch', {
+        ...key, dispatchedAt: Date.now(), pending: true,
+      })
+      return claim.id
     } catch (error) {
-      // 调用方把 `false` 当作「别人已经发过」直接跳过，因此写库失败必须能用日志看见，
-      // 否则数据库故障期间整批推送会静默消失
-      this.logger.warn('[dispatch] 写入去重记录失败，本次按未发送处理: %s', errorMessage(error))
-      return false
+      const [current] = await this.ctx.database.get('anime_dispatch', key)
+      if (current && !current.pending) return null
+      throw error
     }
   }
 
-  /** 释放占用，发送失败时调用以便下次重试 */
-  async release(platform: string, channelId: string, kind: DigestKind, key: string): Promise<void> {
+  async complete(id: number): Promise<void> {
     try {
-      await this.ctx.database.remove('anime_dispatch', { platform, channelId, digestKind: kind, dedupeKey: key })
+      await this.ctx.database.set('anime_dispatch', { id, pending: true }, {
+        pending: false, dispatchedAt: Date.now(),
+      })
     } catch (error) {
-      this.logger.debug('[dispatch] 回滚去重记录失败: %s', errorMessage(error))
+      // 消息已被平台接收，不能走发送失败的释放和重试流程。
+      this.logger.error('[dispatch] 消息已送达，但记录 %d 确认失败: %s', id, errorMessage(error))
+    }
+  }
+
+  async release(id: number): Promise<void> {
+    try {
+      await this.ctx.database.remove('anime_dispatch', { id, pending: true })
+    } catch (error) {
+      this.logger.warn('[dispatch] 释放记录 %d 失败: %s', id, errorMessage(error))
     }
   }
 
@@ -126,13 +111,13 @@ export class Dispatcher {
   async deliver(channel: AnimeChannel, digest: Digest): Promise<void> {
     const bot = this.findBot(channel)
     if (this.config.output.format === 'image') {
+      let buffer: Buffer | undefined
       try {
-        const buffer = await this.renderDigest(digest)
-        await this.send(channel, h.image(buffer, 'image/jpeg'), bot)
-        return
+        buffer = await this.renderDigest(digest)
       } catch (error) {
         this.logger.warn('[dispatch] 出图失败，改用文本发送: %s', errorMessage(error))
       }
+      if (buffer) return this.send(channel, h.image(buffer, 'image/jpeg'), bot)
     }
     const content = await sendTextDigest(bot, channel.guildId, this.config, digest)
     await this.send(channel, content, bot)
@@ -143,11 +128,12 @@ export class Dispatcher {
    * 失败也要退到广播一次：适配器与平台的连接可能只是暂时不可用（如 NapCat / OneBot 端没起来），
    * 此时同一频道上其它已连接的分身仍能把消息发出去。两条路都失败才向上抛，由调用方释放去重记录。
    */
-  private async send(channel: AnimeChannel, content: h.Fragment, bot: Bot | undefined): Promise<void> {
+  async send(channel: Pick<AnimeChannel, 'platform' | 'channelId' | 'botId'>, content: h.Fragment, bot = this.findBot(channel)): Promise<void> {
     const scope = [`${channel.platform}:${channel.channelId}`]
     if (bot) {
       try {
-        await bot.sendMessage(channel.channelId, content)
+        const ids = await bot.sendMessage(channel.channelId, content)
+        if (!ids.length) throw new Error('机器人未返回消息 ID')
         return
       } catch (error) {
         this.logger.debug(
@@ -159,10 +145,11 @@ export class Dispatcher {
     } else {
       this.logger.debug('[dispatch] 找不到受理机器人（%s），改用广播发送', channel.botId)
     }
-    await this.ctx.broadcast(scope, content)
+    const ids = await this.ctx.broadcast(scope, content)
+    if (!ids.length) throw new Error('广播未返回消息 ID')
   }
 
-  private findBot(channel: AnimeChannel): Bot | undefined {
-    return this.ctx.bots.find((item) => item.selfId === channel.botId)
+  private findBot(channel: Pick<AnimeChannel, 'platform' | 'botId'>): Bot | undefined {
+    return this.ctx.bots.find((item) => item.platform === channel.platform && item.selfId === channel.botId)
   }
 }

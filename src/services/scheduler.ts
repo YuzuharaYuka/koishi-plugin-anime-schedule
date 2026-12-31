@@ -1,12 +1,25 @@
+import { ChangeMonitor } from './changes'
+import { dueAt, effective, kinds, preferences, type Kind } from './preferences'
 import { h } from 'koishi'
 import type { Context, Logger } from 'koishi'
 import { DIGEST_LABELS, getMessages } from '../constants'
 import type { Config } from '../config'
-import type { DigestItem, DigestKind, AnimeChannel } from '../types'
+import type { Digest, DigestItem, DigestKind, AnimeChannel } from '../types'
 import type { DigestService } from './digest'
 import type { Dispatcher, DispatchGuard } from './dispatch'
 import { digestKey, updateKey } from './dispatch'
-import { formatClock, formatDate, getSeasonStartMonth, parseClock, resolveClockMs, today } from '../utils/time'
+import { formatClock, formatDate, getSeasonStartMonth, today } from '../utils/time'
+
+const RETRY_MINUTES = [1, 5, 15]
+
+interface Retry {
+  at: number
+  attempt: number
+}
+
+function channelKey(channel: Pick<AnimeChannel, 'platform' | 'channelId'>): string {
+  return JSON.stringify([channel.platform, channel.channelId])
+}
 
 /** 一次调度里单个推送类型的结果，用于日志汇总 */
 interface PushResult {
@@ -23,14 +36,17 @@ interface PushResult {
  * 当天是否真的发过由 `DispatchGuard` 的唯一键决定。
  */
 export class Scheduler {
+  private changes = new ChangeMonitor()
   private timer: (() => void) | null = null
   private running = false
-  /** 已经提示过「没有推送目标」的类型，避免每天刷同一条 info */
-  private readonly noTargetWarned = new Set<DigestKind>()
   private lastMinuteKey = ''
   private lastReminderAt = 0
-  /** 当天已经处理过的推送类型，避免「时刻已过」被每分钟重复执行 */
-  private handled: { date: string; kinds: Set<DigestKind> } = { date: '', kinds: new Set() }
+  private date = ''
+  private readonly handled = new Set<string>()
+  private readonly wake = new Map<Kind, number>()
+  private readonly queryAttempts = new Map<Kind, number>()
+  private revision = 0
+  private readonly retries = new Map<string, Retry>()
 
   constructor(
     private ctx: Context,
@@ -39,12 +55,12 @@ export class Scheduler {
     private digest: DigestService,
     private dispatcher: Dispatcher,
     private guard: DispatchGuard,
-    private onIdle: () => Promise<void>,
+    private warmCovers?: (digest: Digest) => Promise<void>,
   ) {}
 
   start(): void {
     this.timer = this.ctx.setInterval(() => void this.tick(), 30 * 1000)
-    this.logger.info('[scheduler] 调度已启动，推送时刻按 %s 计算', this.config.timeZone)
+    this.logger.debug('[scheduler] 调度已启动，推送时刻按 %s 计算', this.config.timeZone)
   }
 
   stop(): void {
@@ -71,14 +87,9 @@ export class Scheduler {
     this.running = true
     try {
       const due = this.dueKinds(now)
-      const reminder = this.config.push.updateReminderEnabled && this.reminderDue(now)
-      // 没有到期的推送就不碰数据库：清理与落盘只在真正有推送/提醒的轮次里跑。
-      // 提醒默认每 10 分钟轮询一次，因此缓存落盘与过期记录清理也随之变成约 10 分钟一次。
-      if (!due.length && !reminder) return
+      const reminder = this.reminderDue(now)
       for (const kind of due) await this.pushKind(kind, now)
       if (reminder) await this.pushUpdateReminders(now)
-      await this.guard.cleanup()
-      await this.onIdle()
     } catch (error) {
       this.logger.error('[scheduler] 调度执行失败:', error)
     } finally {
@@ -97,31 +108,17 @@ export class Scheduler {
     return true
   }
 
-  /**
-   * 当前时刻已经过了哪些配置好的推送时刻。只要求「已过」而不是「正好在这一分钟内」：否则
-   * 进程在 08:00 之后启动、或服务器休眠错过那一分钟，当天的推送就永远不会发生。
-   */
-  private dueKinds(now: number): DigestKind[] {
-    const kinds: DigestKind[] = []
+  // 只在下一个群到点、失败重试或设置变化后重新查询频道。
+  invalidate(): void {
+    this.revision++
+    this.wake.clear()
+  }
+
+  private dueKinds(now: number): Kind[] {
     const date = today(this.config.timeZone, now)
-
-    const passed = (clockText: string): boolean => {
-      const clock = parseClock(clockText)
-      if (!clock) return false
-      return now >= resolveClockMs(date, clock, this.config.timeZone)
-    }
-
-    if (this.config.push.dailyEnabled && passed(this.config.schedule.dailyTime)) kinds.push('daily')
-    if (this.config.push.nightEnabled && passed(this.config.schedule.nightTime)) kinds.push('night')
-    // 本季表只在季度首日发一次：1 / 4 / 7 / 10 月的 1 日
-    if (this.config.push.seasonEnabled && this.isSeasonStart(date) && passed(this.config.schedule.seasonTime)) {
-      kinds.push('season')
-    }
-    if (this.config.push.weeklyEnabled && passed(this.config.schedule.weeklyTime)) {
-      const weekday = this.localWeekday(date)
-      if (weekday === this.config.schedule.weeklyWeekday) kinds.push('weekly')
-    }
-    return kinds
+    return kinds.filter(kind => this.config.push[`${kind}Enabled`]
+      && (kind !== 'season' || this.isSeasonStart(date))
+      && (this.date !== date || now >= (this.wake.get(kind) ?? 0)))
   }
 
   /** 本地日期是否是季度首日（1 / 4 / 7 / 10 月的 1 日） */
@@ -130,74 +127,117 @@ export class Scheduler {
     return day === 1 && getSeasonStartMonth(month) === month && year > 0
   }
 
-  /** 记录「这一天的这个类型已处理」，跨天自动重置；返回 false 表示今天已处理过 */
-  private markHandled(kind: DigestKind, date: string): boolean {
-    if (this.handled.date !== date) this.handled = { date, kinds: new Set() }
-    if (this.handled.kinds.has(kind)) return false
-    this.handled.kinds.add(kind)
-    return true
-  }
-
-  /** 按本地时区算某天是星期几 */
-  private localWeekday(date: string): number {
-    const [year, month, day] = date.split('-').map(Number)
-    return new Date(Date.UTC(year, month - 1, day)).getUTCDay()
-  }
-
-  /**
-   * 向所有开启了该类型的频道推送。每种类型每天只真正尝试一次，否则「时刻已过」会让它从推送
-   * 时刻到当天结束每分钟重复查库与构建；当天是否真的发过仍由 `DispatchGuard` 决定。
-   */
-  async pushKind(kind: DigestKind, now = Date.now()): Promise<PushResult> {
+  async pushKind(kind: Kind, now = Date.now()): Promise<PushResult> {
     const result: PushResult = { kind, targets: 0, sent: 0, skipped: 0, failed: 0 }
     const date = today(this.config.timeZone, now)
-    if (!this.markHandled(kind, date)) return result
-
-    const channels = await this.enabledChannels(kind)
-    if (!channels.length) {
-      // 一个频道都没开时这条每天都会触发一次，只在首次给 info，之后按 debug 记
-      const message = '[push] %s: 没有启用的推送目标，跳过本次推送'
-      if (this.noTargetWarned.has(kind)) this.logger.debug(message, DIGEST_LABELS[kind])
-      else {
-        this.noTargetWarned.add(kind)
-        this.logger.info(message, DIGEST_LABELS[kind])
-      }
+    if (date !== this.date) {
+      this.date = date
+      this.handled.clear()
+      this.retries.clear()
+      this.queryAttempts.clear()
+      this.wake.clear()
+    }
+    if (now < (this.wake.get(kind) ?? 0)) return result
+    const revision = this.revision
+    const schedule = (at: number) => {
+      if (revision === this.revision) this.wake.set(kind, Math.min(this.wake.get(kind) ?? Infinity, at))
+    }
+    this.wake.set(kind, Infinity)
+    const queryFailures = this.queryAttempts.get(kind) ?? 0
+    let channels: AnimeChannel[]
+    try {
+      channels = await this.enabledChannels(kind)
+      this.queryAttempts.delete(kind)
+    } catch (error) {
+      result.failed++
+      const attempt = queryFailures
+      const minutes = RETRY_MINUTES[Math.min(attempt, RETRY_MINUTES.length - 1)]
+      this.logger.warn('[push] %s查询推送目标失败，%d 分钟后重试', DIGEST_LABELS[kind], minutes, error)
+      this.queryAttempts.set(kind, attempt + 1)
+      // 查询故障不应让尚未到点的其他群整天停发。
+      schedule(now + minutes * 60000)
       return result
     }
-    result.targets = channels.length
+    if (!channels.length) {
+      this.logger.debug('[push] %s 无启用的推送目标', DIGEST_LABELS[kind])
+      return result
+    }
 
     const key = digestKey(kind, date)
 
+    const warming = new Set<number>()
     for (const channel of channels) {
+      const id = kind + channelKey(channel)
+      if (this.handled.has(id)) continue
+      const settings = effective(this.config, preferences(channel))
+      if (JSON.parse(channel.skipDates || '{}')[kind] === date) continue
+      const retry = this.retries.get(id)
+      const at = Math.max(retry?.at ?? 0, dueAt(kind, date, settings, this.config.timeZone))
+      if (at > now) {
+        const warm = this.warmCovers
+        if (!warm || retry || !Number.isFinite(at)) {
+          schedule(at)
+        } else if (at - now > 60000) {
+          schedule(at - 60000)
+        } else {
+          schedule(at)
+          // 同一时刻的全量推送只预热一次。订阅模式按群筛选，预热失败不影响正式发送。
+          const only = settings.mode === 'subscribed'
+          if (only || !warming.has(at)) {
+            if (!only) warming.add(at)
+            void this.digest.build(kind, channel.platform, channel.channelId, now, only)
+              .then(warm)
+              .catch(error => this.logger.debug('[push] 封面预热失败: %s', error))
+          }
+        }
+        continue
+      }
+      this.handled.add(id)
+      this.retries.delete(id)
+      result.targets++
+      let claim: number | null = null
       try {
         // 逐群构建，但除订阅标记外的部分由 `DigestService.shared()` 复用：订阅集合按
         // `platform:channelId` 算，「已订阅」气泡不能跨群复用，否则除第一个群以外都会
         // 显示第一个群的订阅标记
-        const current = await this.digest.build(kind, channel.platform, channel.channelId, now)
+        const current = await this.digest.build(kind, channel.platform, channel.channelId, now, settings.mode === 'subscribed')
         if (!current.groups.length) {
           result.skipped++
           this.logger.debug('[push] %s: %s:%s 本次没有符合条件的作品，跳过', DIGEST_LABELS[kind], channel.platform, channel.channelId)
           continue
         }
         this.logger.debug('[push] 准备发送 %s 给 %s:%s', DIGEST_LABELS[kind], channel.platform, channel.channelId)
-        if (!(await this.guard.reserve(channel.platform, channel.channelId, kind, key))) {
+        claim = await this.guard.reserve(channel.platform, channel.channelId, kind, key)
+        if (claim === null) {
           result.skipped++
           continue
         }
         await this.dispatcher.deliver(channel, current)
+        await this.guard.complete(claim)
         result.sent++
       } catch (error) {
         result.failed++
-        await this.guard.release(channel.platform, channel.channelId, kind, key)
-        this.logger.warn('[push] 向 %s:%s 发送 %s 失败:', channel.platform, channel.channelId, DIGEST_LABELS[kind], error)
+        const attempt = (retry?.attempt ?? 0) + queryFailures
+        const minutes = RETRY_MINUTES[attempt]
+        if (minutes) {
+          const at = now + minutes * 60000
+          this.handled.delete(id)
+          this.retries.set(id, { at, attempt: attempt + 1 })
+          schedule(at)
+        }
+        if (claim !== null) await this.guard.release(claim)
+        const retryHint = minutes ? `${minutes} 分钟后重试` : '本轮重试次数已用完'
+        this.logger[minutes ? 'warn' : 'error']('[push] %s:%s 发送%s失败，%s', channel.platform, channel.channelId, DIGEST_LABELS[kind], retryHint, error)
       }
     }
+
+    if (!result.targets) return result
 
     // 推送内容已经发完，评分过期的条目在后台补，不拖慢这一轮推送
     this.digest.localizer.kickScoreRefresh()
 
     if (result.sent === 0 && result.failed === 0) {
-      this.logger.info('[push] %s: 本次没有符合条件的作品，未发送任何消息', DIGEST_LABELS[kind])
+      this.logger.debug('[push] %s: 无内容或已推送，跳过本轮', DIGEST_LABELS[kind])
       return result
     }
 
@@ -231,7 +271,17 @@ export class Scheduler {
     const lookaheadMs = this.config.schedule.updateLookaheadMinutes * 60 * 1000
     const windowEnd = now + lookaheadMs
 
-    const subscriptions = await this.ctx.database.get('anime_subscription', { enabled: true })
+    const rows = await this.ctx.database.get('anime_subscription', { enabled: true })
+    // 按会话汇总偏好，避免每部订阅都查询一次频道表。
+    const channels = rows.length ? await this.ctx.database.get('anime_channel', {}) : []
+    const byKey = new Map(channels.map(row => [channelKey(row), row]))
+    const channelOf = (row: typeof rows[number]) => byKey.get(channelKey(row))
+    try {
+      await this.changes.poll(this.config, rows, channelOf, this.digest, this.guard, this.dispatcher, this.logger, now)
+    } catch (error) {
+      this.logger.warn('[push] 播出变动检查失败:', error)
+    }
+    const subscriptions = rows.filter(row => effective(this.config, preferences(channelOf(row))).airing)
     if (!subscriptions.length) return result
 
     // 取数窗口按提前量放大：窗口从本地零点起算，固定取 2 天会在提前量更大时漏掉场次
@@ -239,49 +289,62 @@ export class Scheduler {
     const airings = (await this.digest.upcomingAirings(
       [...new Set(subscriptions.map((item) => item.tid))],
       days,
+      now,
     )).filter((item) => item.atMs > now && item.atMs <= windowEnd)
     if (!airings.length) return result
 
-    const byTid = new Map(airings.map((item) => [item.tid, item]))
-    const byChannel = new Map<string, { platform: string; channelId: string; items: Map<string, DigestItem> }>()
+    const byTid = new Map<string, DigestItem[]>()
+    for (const item of airings) {
+      const list = byTid.get(item.tid) ?? []
+      list.push(item)
+      byTid.set(item.tid, list)
+    }
+    const byChannel = new Map<string, { platform: string; channelId: string; items: Map<string, DigestItem[]> }>()
     for (const subscription of subscriptions) {
-      const airing = byTid.get(subscription.tid)
-      if (!airing) continue
-      const key = `${subscription.platform}:${subscription.channelId}`
+      const matches = byTid.get(subscription.tid)
+      if (!matches) continue
+      const key = channelKey(subscription)
       let bucket = byChannel.get(key)
       if (!bucket) {
         bucket = { platform: subscription.platform, channelId: subscription.channelId, items: new Map() }
         byChannel.set(key, bucket)
       }
-      bucket.items.set(airing.tid, airing)
+      for (const item of matches) {
+        // 同一时刻连播多话只抢占一次，消息里保留每一话。
+        const key = updateKey(item.tid, item.atMs)
+        const episodes = bucket.items.get(key) ?? []
+        if (!episodes.some(ep => ep.episodeCount === item.episodeCount)) episodes.push(item)
+        bucket.items.set(key, episodes)
+      }
     }
 
     for (const bucket of byChannel.values()) {
       // 只订阅过、从未执行 `anime.on/off` 的群没有频道行，不能因此丢掉提醒
-      const channel = await this.digest.getChannel(bucket.platform, bucket.channelId)
-      const botId = channel?.botId
       result.targets++
-
-      const fresh: DigestItem[] = []
-      const sorted = [...bucket.items.values()].sort((a, b) => a.atMs - b.atMs)
-      for (const item of sorted) {
-        if (await this.guard.reserve(bucket.platform, bucket.channelId, 'sub', updateKey(item.tid, item.atMs))) {
-          fresh.push(item)
-        }
-      }
-      if (!fresh.length) {
-        result.skipped++
-        continue
-      }
-
+      const claims: number[] = []
       try {
+        const channel = byKey.get(channelKey(bucket))
+        const fresh: DigestItem[] = []
+        const sorted = [...bucket.items].sort(([, a], [, b]) => a[0].atMs - b[0].atMs)
+        for (const [key, episodes] of sorted) {
+          const id = await this.guard.reserve(bucket.platform, bucket.channelId, 'sub', key)
+          if (id === null) continue
+          claims.push(id)
+          fresh.push(...episodes)
+        }
+        if (!fresh.length) {
+          result.skipped++
+          continue
+        }
+
         // 与推送表同一套版式：首行时刻 + 集数，标题与提示各占一行
         const lines = fresh.map((item) => {
           const inMinutes = Math.max(0, Math.round((item.atMs - now) / 60000))
           const episode = item.recurring && item.episodeCount > 0
             ? getMessages(this.config.locale).episodeUnit(item.episodeCount)
             : ''
-          const lead = episode ? `${item.time} ${episode}` : item.time
+          const clock = item.date === today(this.config.timeZone, now) ? item.time : `${item.date} ${item.time}`
+          const lead = episode ? `${clock} ${episode}` : clock
           return `${lead}\n  ${item.name}\n  还有约 ${inMinutes} 分钟开播`
         })
         const message = h.text([
@@ -289,15 +352,12 @@ export class Scheduler {
           ...lines,
         ].join('\n\n'))
 
-        const bot = botId ? this.ctx.bots.find((entry) => entry.selfId === botId) : undefined
-        if (bot) await bot.sendMessage(bucket.channelId, message)
-        else await this.ctx.broadcast([`${bucket.platform}:${bucket.channelId}`], message)
+        await this.dispatcher.send({ ...bucket, botId: channel?.botId ?? '' }, message)
+        await Promise.all(claims.map(id => this.guard.complete(id)))
         result.sent++
       } catch (error) {
         result.failed++
-        for (const item of fresh) {
-          await this.guard.release(bucket.platform, bucket.channelId, 'sub', updateKey(item.tid, item.atMs))
-        }
+        await Promise.all(claims.map(id => this.guard.release(id)))
         this.logger.warn('[push] 向 %s:%s 发送开播提醒失败:', bucket.platform, bucket.channelId, error)
       }
     }

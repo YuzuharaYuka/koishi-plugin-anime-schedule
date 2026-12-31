@@ -1,6 +1,7 @@
+import { nextLine } from './countdown'
 import type { SKRSContext2D } from '@napi-rs/canvas'
 import { createCanvas } from '@napi-rs/canvas'
-import { THEME, drawCard, drawContainImage, drawCoverPlaceholder, drawPill, fillRoundRect, fitText, strokeRoundRect } from './canvas'
+import { THEME, drawTitle, drawCard, drawContainImage, drawCoverPlaceholder, drawPill, fillRoundRect, fitText, wrapText, wrapSummary, strokeRoundRect } from './canvas'
 import { FONT_SIZE, font } from './fonts'
 import type { SubjectInfo } from '../services/info'
 import type { Messages } from '../constants'
@@ -12,8 +13,9 @@ const L = {
   radius: 16,
   gap: 20,
 
-  /** 封面高度基本固定，宽度随图片比例伸缩，使 header 高度由右侧文字区决定 */
-  posterHeight: 168,
+  /** 封面随右侧文字高度伸缩，过长的标签组允许超出封面。 */
+  posterMinHeight: 144,
+  posterMaxHeight: 216,
   posterRatio: 3 / 4,
   posterMaxWidth: 160,
 
@@ -46,7 +48,6 @@ const L = {
   summaryGap: 14,
 
   /** 评分图表：10 柱 × (柱宽 + 间距)，另留 10 个刻度数字的位置 */
-  scoreChartWidth: 240,
   scoreChartHeight: 60,
   scoreAxisHeight: 18,
   scoreBarWidth: 18,
@@ -84,44 +85,50 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
   // 卡片画在 x=padding、宽 width-padding*2；内容再各让 padding，故内容区为 width-padding*4
   const cardWidth = L.width - L.padding * 2
   const inner = L.width - L.padding * 4
-  const posterHeight = L.posterHeight
-  const posterWidth = Math.round(
-    Math.min(L.posterMaxWidth, Math.max(96, cover ? posterHeight * (cover.width / cover.height) : posterHeight * L.posterRatio)),
-  )
-  const textWidth = inner - posterWidth - L.gap
-
-  // 高度取决于折行结果，先用同宽上下文量一遍（复用同一个，不必每张卡都新建画布）
+  const posterRatio = cover?.height ? cover.width / cover.height : L.posterRatio
   const measure = measureContext()
-  // 「已订阅」徽标贴右缘，标题折行必须先让出这块宽度，否则首行末字会被盖住
   measure.font = font(L.chipSize, true)
   const badgeWidth = info.subscribed ? measure.measureText(messages.subscribedBadge).width + 20 : 0
-  const titleWidth = badgeWidth > 0 ? textWidth - badgeWidth - 8 : textWidth
-  const titleLines = wrapText(measure, info.name, titleWidth, L.titleSize, 2, true)
   const chips = buildChips(info, messages)
-  const chipRows = layoutChips(measure, chips, textWidth)
-  const cleanSummary = stripSummaryNoise(info.summary)
-  const summaryLines = cleanSummary
-    ? wrapText(measure, cleanSummary, inner, L.bodySize, L.summaryLines, false)
-    : []
+  const next = nextLine(info, messages)
+  const nextHeight = L.bodyLineHeight + 4
+
+  // 先根据右栏估算封面高度，再按原图比例确定宽度，最后用实际可用宽度折行。
+  function layoutHeader(posterWidth: number) {
+    const textWidth = inner - posterWidth - L.gap
+    const titleWidth = badgeWidth ? textWidth - badgeWidth - 8 : textWidth
+    measure.font = font(L.titleSize, true)
+    const titleLines = wrapText(measure, info.name, textWidth, 2, titleWidth)
+    const chipRows = layoutChips(measure, chips, textWidth)
+    const rightHeight = titleLines.length * (L.titleSize + 6)
+      + (info.original ? L.originalSize + 8 : 0)
+      + L.scoreSize + 12
+      + chipRows.length * (L.chipHeight + L.chipGap)
+    measure.font = font(L.bodySize)
+    const inlineNext = !!next && measure.measureText(next).width <= textWidth
+    const rightBlock = rightHeight + (inlineNext ? nextHeight : 0)
+    const posterHeight = Math.min(L.posterMaxHeight, Math.max(L.posterMinHeight, rightBlock))
+    return { textWidth, titleLines, chipRows, rightHeight, inlineNext, rightBlock, posterHeight }
+  }
+  const initial = layoutHeader(L.posterMaxWidth)
+  const posterWidth = Math.min(L.posterMaxWidth, Math.max(96, Math.round(initial.posterHeight * posterRatio)))
+  const { textWidth, titleLines, chipRows, rightHeight, inlineNext, rightBlock, posterHeight } =
+    posterWidth === L.posterMaxWidth ? initial : layoutHeader(posterWidth)
+  const cleanSummary = stripSummaryNoise(info.summarySource ?? info.summary)
+  measure.font = font(L.bodySize)
+  const summaryLines = wrapSummary(measure, cleanSummary, inner, L.summaryLines)
   const hasSummary = summaryLines.length > 0
 
-  // 右栏高度：标题 + 原名 + 评分 + 标签行
-  const rightHeight = titleLines.length * (L.titleSize + 6)
-    + (info.original ? L.originalSize + 8 : 0)
-    + L.scoreSize + 12
-    + chipRows.length * (L.chipHeight + L.chipGap)
-    // 再留 gap 余量，保证正文区始终在封面之下（右栏比封面矮时会被压住）
-  const headerHeight = Math.max(posterHeight, rightHeight) + L.gap
-
-  const summaryHeight = hasSummary
-    ? L.summaryGap + L.sectionTitleSize + L.sectionTitleGap + summaryLines.length * L.bodyLineHeight
-    : 0
-
-  // 左列按 12 个胶囊精确算宽，右列固定宽度；中间空隙由剩余空间吸收
-  const scoreColumnWidth = L.scoreChartWidth
-  const scoreColumnX = L.padding + inner - scoreColumnWidth
+  const left = L.padding * 2
+  const top = L.padding * 2
+  const headerBottom = top + Math.max(posterHeight, rightBlock)
+  const nextY = inlineNext ? top + rightHeight + 4 : headerBottom + L.summaryGap
+  const summaryY = next && !inlineNext ? nextY + L.bodyLineHeight + L.summaryGap : headerBottom + L.sectionGap
+  const summaryTextY = summaryY + L.sectionTitleSize + L.sectionTitleGap
+  const scoreColumnWidth = 10 * L.scoreBarWidth + 9 * L.scoreBarGap
+  const scoreColumnX = left + inner - scoreColumnWidth
   const progressColumnWidth = L.epPerRow * L.epMinWidth + (L.epPerRow - 1) * L.epGap
-  const footerTop = L.padding + headerHeight + summaryHeight + L.sectionGap
+  const footerTop = hasSummary ? summaryTextY + summaryLines.length * L.bodyLineHeight + L.sectionGap : summaryY
   const bandTop = footerTop + L.sectionTitleSize + L.sectionTitleGap
   const band = bandMetrics(bandTop, info.totalEpisodes, progressColumnWidth)
   // 两列顶部对齐、各自决定高度，取较高者作为底块高度
@@ -132,9 +139,6 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
     ctx.fillStyle = THEME.background
     ctx.fillRect(0, 0, L.width, height)
     drawCard(ctx, L.padding, L.padding, cardWidth, height - L.padding * 2, L.radius, { shadow: true })
-
-    const left = L.padding * 2
-    const top = L.padding * 2
 
     // ── 封面 ──
     if (cover) drawContainImage(ctx, cover, left, top, posterWidth, posterHeight, { radius: L.coverRadius, shadow: true })
@@ -149,7 +153,7 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
     ctx.font = font(L.titleSize, true)
     ctx.fillStyle = THEME.title
     for (const line of titleLines) {
-      ctx.fillText(line, textLeft, cursor)
+      drawTitle(ctx, line, textLeft, cursor)
       cursor += L.titleSize + 6
     }
     // 「已订阅」贴标题行右侧，右边缘与卡片内边距对齐。用低饱和软胶囊而非实心色块：
@@ -157,7 +161,7 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
     if (info.subscribed) {
       drawPill(ctx, messages.subscribedBadge, textLeft + textWidth - badgeWidth, top, {
         font: font(L.chipSize, true),
-        color: THEME.accent,
+        color: THEME.badgeText,
         background: THEME.accentSoft,
         height: 24,
         paddingX: 10,
@@ -175,8 +179,9 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
     if (info.score !== null) {
       ctx.font = font(L.scoreSize, true)
       ctx.fillStyle = THEME.score
-      ctx.fillText(String(info.score), textLeft, cursor)
-      const scoreWidth = ctx.measureText(String(info.score)).width
+      const score = info.score.toFixed(1)
+      ctx.fillText(score, textLeft, cursor)
+      const scoreWidth = ctx.measureText(score).width
       ctx.font = font(L.bodySize)
       ctx.fillStyle = THEME.muted
       const votes = info.ratingTotal !== null ? `${info.ratingTotal} ${messages.infoVotes}` : ''
@@ -190,11 +195,17 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
 
     drawChips(ctx, chipRows, textLeft, cursor)
 
+    if (next) {
+      ctx.font = font(L.bodySize)
+      ctx.fillStyle = THEME.body
+      ctx.textBaseline = 'top'
+      ctx.fillText(fitText(ctx, next, inlineNext ? textWidth : inner), inlineNext ? textLeft : left, nextY)
+    }
+
     // ── 简介 ──
     if (hasSummary) {
-      let y = L.padding + headerHeight + L.sectionGap
-      drawSectionTitle(ctx, messages.infoSummary, left, y)
-      y += L.sectionTitleSize + 10
+      drawSectionTitle(ctx, messages.infoSummary, left, summaryY)
+      let y = summaryTextY
       ctx.font = font(L.bodySize)
       ctx.fillStyle = THEME.body
       for (const line of summaryLines) {
@@ -212,7 +223,7 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
       titleLine, band.baseline,
     )
 
-    // ── 页脚：左边条目 ID（供 `anime.sub` / `anime.info` 直接抄），右边数据更新时间 ──
+    // ── 页脚：左边条目 ID（供 `anime.sub` / `anime.info` 直接抄），右边图片生成时间 ──
     ctx.font = font(FONT_SIZE.footer)
     ctx.textBaseline = 'top'
     const footerY = height - L.padding - L.footerHeight + 4
@@ -222,6 +233,8 @@ export function renderInfoCard(card: InfoCard): { width: number; height: number;
       ctx.fillText(`ID:${info.bgmId}`, left, footerY)
     }
     ctx.fillStyle = THEME.muted
+    ctx.textAlign = 'center'
+    ctx.fillText(messages.infoSource, L.width / 2, footerY)
     ctx.textAlign = 'right'
     ctx.fillText(card.footer, L.width - L.padding * 2, footerY)
     ctx.textAlign = 'left'
@@ -241,6 +254,8 @@ function buildChips(info: SubjectInfo, messages: Messages): string[] {
 }
 
 function statusText(status: SubjectInfo['status'], messages: Messages): string {
+  if (status === 'hiatus') return messages.infoHiatus
+  if (status === 'cancelled') return messages.infoCancelled
   if (status === 'airing') return messages.infoAiring
   if (status === 'finished') return messages.infoFinished
   if (status === 'upcoming') return messages.infoUpcoming
@@ -252,8 +267,9 @@ function layoutChips(ctx: SKRSContext2D, chips: string[], maxWidth: number): str
   const rows: string[][] = []
   let row: string[] = []
   let used = 0
-  for (const chip of chips) {
-    ctx.font = font(L.chipSize)
+  ctx.font = font(L.chipSize)
+  for (const label of chips) {
+    const chip = fitText(ctx, label, maxWidth - 20)
     const width = ctx.measureText(chip).width + 20
     if (row.length && used + L.chipGap + width > maxWidth) {
       rows.push(row)
@@ -305,7 +321,7 @@ function gridMetrics(total: number, width: number, perRow: number): { cols: numb
   return { cols, rows, height: rows * L.epHeight + (rows - 1) * L.epGap }
 }
 
-/** 底部两列的几何：两列顶部对齐、各自决定高度互不拉伸；柱区不超过左列高度，避免柱子顶到上一行胶囊 */
+/** 底部两列的几何：两列顶部对齐、各自决定高度互不拉伸 */
 function bandMetrics(
   bandTop: number,
   total: number | null,
@@ -315,8 +331,8 @@ function bandMetrics(
     ? gridMetrics(total, progressWidth, L.epPerRow)
     : null
   const progressHeight = grid?.height ?? L.bodySize
-  // 柱区固定高度；同时不超过左列高度，避免柱子从基线往上长时压到上一行胶囊
-  const barRoom = Math.max(14, Math.min(L.scoreChartHeight, progressHeight))
+  // 短篇也保留足够的柱高，避免一行进度格把评分分布压扁。
+  const barRoom = L.scoreChartHeight
   const scoreHeight = barRoom + L.scoreAxisHeight
   return { progressHeight, scoreHeight, baseline: bandTop + barRoom, grid }
 }
@@ -363,6 +379,9 @@ function drawProgressTile(
   ctx.font = font(11, false)
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
+  const nextEpisode = info.status === 'airing' || info.status === 'upcoming'
+    ? info.nextEpisode?.episode ?? (aired !== null ? aired + 1 : null)
+    : null
   for (let index = 0; index < (total ?? 0); index++) {
     const col = index % grid.cols
     const row = Math.floor(index / grid.cols)
@@ -373,6 +392,9 @@ function drawProgressTile(
       // 已播：实心珊瑚红 + 白字（与列表里「已订阅」气泡同色）
       fillRoundRect(ctx, pillX, pillY, L.epMinWidth, L.epHeight, radius, THEME.accent)
       ctx.fillStyle = THEME.onAccent
+    } else if (index + 1 === nextEpisode) {
+      strokeRoundRect(ctx, pillX + 0.75, pillY + 0.75, L.epMinWidth - 1.5, L.epHeight - 1.5, radius, THEME.nextBorder, 1.5)
+      ctx.fillStyle = THEME.accent
     } else {
       // 未播：浅灰底 + 浅灰字 + 更浅的描边勾出轮廓；仅靠底色时与白色卡片难以区分
       fillRoundRect(ctx, pillX, pillY, L.epMinWidth, L.epHeight, radius, THEME.inert)
@@ -405,7 +427,7 @@ function drawScoreTile(
   if (!count) {
     ctx.font = font(L.bodySize)
     ctx.fillStyle = THEME.muted
-    ctx.fillText(messages.infoNoScore, x, baseline - L.bodySize)
+    ctx.fillText(messages.infoNoScore, x, titleY + L.sectionTitleSize + L.sectionTitleGap + 2)
     return
   }
 
@@ -450,44 +472,4 @@ function drawScoreTile(
 /** 去掉简介噪声：部分条目把「中文简介 + `[简介原文]` + 日文原文」拼在一起，截到标记为止 */
 function stripSummaryNoise(summary: string): string {
   return (summary ?? '').split(/\[(?:简介原文|内容简介|原文简介)\]/i)[0].trim()
-}
-
-/** 按像素宽度折行，最多 `maxLines` 行，最后一行超出时补省略号 */
-function wrapText(
-  ctx: SKRSContext2D,
-  text: string,
-  maxWidth: number,
-  size: number,
-  maxLines: number,
-  bold: boolean,
-): string[] {
-  const value = (text ?? '').trim()
-  if (!value || maxWidth <= 0 || maxLines < 1) return []
-  ctx.font = font(size, bold)
-  if (ctx.measureText(value).width <= maxWidth) return [value]
-
-  const lines: string[] = []
-  let current = ''
-  let rest = ''
-  // 中文无词边界，逐字累加；英文单词被拆开不影响可读性
-  for (const char of value) {
-    const next = current + char
-    if (ctx.measureText(next).width > maxWidth && current) {
-      lines.push(current)
-      current = char
-      if (lines.length === maxLines) {
-        // 第 maxLines 行填满后仍有剩余，记下待补省略号。不可将 `current` 整段拼回：
-        // 它此时可能已很长，`fitText` 遇「整串超宽」会返回空串并画出界
-        rest = current
-        current = ''
-        break
-      }
-    } else {
-      current = next
-    }
-  }
-  if (lines.length < maxLines && current) lines.push(current)
-  else if (rest) lines[maxLines - 1] = fitText(ctx, `${lines[maxLines - 1]}${rest}`, maxWidth)
-  if (lines.length > maxLines) lines.length = maxLines
-  return lines
 }

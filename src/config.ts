@@ -33,6 +33,9 @@ export interface Config {
     nightEnabled: boolean
     weeklyEnabled: boolean
     seasonEnabled: boolean
+    mode: 'all' | 'subscribed'
+    changeReminderEnabled: boolean
+    delayMinutes: number
     updateReminderEnabled: boolean
   }
 
@@ -126,26 +129,32 @@ export const Config: Schema<Config> = Schema.intersect([
       Schema.const('Asia/Taipei').description('Asia/Taipei (UTC+8)'),
       Schema.const('UTC').description('UTC'),
     ])
-      .description('日期与时刻的换算时区')
+      .description('查询、推送和提醒使用的时区')
       .default('Asia/Shanghai'),
     locale: Schema.union([
       Schema.const('zh-CN').description('简体中文'),
       Schema.const('ja-JP').description('日本語'),
       Schema.const('en-US').description('English'),
     ])
-      .description('界面文案语言，不影响标题')
+      .description('番剧表和详情的语言，标题另行设置')
       .default('zh-CN'),
-  }).description('基础'),
+  }).description('基础设置'),
 
   Schema.object({
     push: Schema.object({
-      dailyEnabled: Schema.boolean().description('开启后每天推送更新表').default(true),
-      nightEnabled: Schema.boolean().description('开启后推送深夜档更新表').default(true),
-      weeklyEnabled: Schema.boolean().description('开启后每周推送更新表').default(true),
-      seasonEnabled: Schema.boolean().description('开启后每季首日推送新番表').default(true),
-      updateReminderEnabled: Schema.boolean().description('开启后推送订阅开播提醒').default(true),
+      dailyEnabled: Schema.boolean().description('每日推送总开关').default(true),
+      nightEnabled: Schema.boolean().description('深夜推送总开关').default(true),
+      weeklyEnabled: Schema.boolean().description('每周推送总开关').default(true),
+      seasonEnabled: Schema.boolean().description('季度推送总开关').default(true),
+      mode: Schema.union([
+        Schema.const('all').description('全部番剧'),
+        Schema.const('subscribed').description('仅已订阅番剧'),
+      ]).default('all').description('默认推送范围，各群可用「番剧推送模式」修改'),
+      changeReminderEnabled: Schema.boolean().default(false).description('默认启用延期、停播和复播提醒'),
+      delayMinutes: Schema.number().min(1).step(1).default(60).description('同一话推迟多少分钟后提醒'),
+      updateReminderEnabled: Schema.boolean().description('订阅开播提醒总开关，关闭后各群均不提醒开播').default(true),
     }),
-  }).description('推送'),
+  }).description('定时推送与提醒'),
 
   Schema.object({
     schedule: Schema.object({
@@ -153,17 +162,24 @@ export const Config: Schema<Config> = Schema.intersect([
         .pattern(TIME_PATTERN)
         .description('每日推送时刻（HH:mm）')
         .default('08:00'),
-      nightRange: Schema.tuple([
-        Schema.string().pattern(TIME_PATTERN).required(),
-        Schema.string().pattern(TIME_PATTERN).required(),
-      ])
-        // tuple 的推断类型是可变长数组，这里收窄成固定两元组
-        .description('深夜档起止时间（HH:mm，开始→次日结束）')
-        .default([...DEFAULT_NIGHT_RANGE]) as Schema<[string, string]>,
+      dailyOffsetDays: Schema.number()
+        .min(DAILY_OFFSET_MIN).max(DAILY_OFFSET_MAX).step(1)
+        .description('日表日期偏移（天），0 为今天，1 为明天，-1 为昨天')
+        .default(0),
       nightTime: Schema.string()
         .pattern(TIME_PATTERN)
         .description('深夜档推送时刻（HH:mm）')
         .default('21:00'),
+      nightRange: Schema.tuple([
+        Schema.string().pattern(TIME_PATTERN).required(),
+        Schema.string().pattern(TIME_PATTERN).required(),
+      ])
+        // Schemastery 将 tuple 元素推断为可选。两项均必填，缺省时使用完整的默认时段。
+        .description('深夜档筛选范围，当天 12:00–23:59 至次日 00:00–11:59')
+        .default([...DEFAULT_NIGHT_RANGE]) as unknown as Schema<[string, string]>,
+      weeklyWeekday: Schema.union(WEEKDAYS.map((item) => Schema.const(item.value).description(item.label)))
+        .description('周表推送星期')
+        .default(1),
       weeklyTime: Schema.string()
         .pattern(TIME_PATTERN)
         .description('周表推送时刻（HH:mm）')
@@ -172,23 +188,16 @@ export const Config: Schema<Config> = Schema.intersect([
         .pattern(TIME_PATTERN)
         .description('季度首日推送时刻（HH:mm）')
         .default('08:00'),
-      weeklyWeekday: Schema.union(WEEKDAYS.map((item) => Schema.const(item.value).description(item.label)))
-        .description('周表推送星期')
-        .default(1),
-      dailyOffsetDays: Schema.number()
-        .min(DAILY_OFFSET_MIN).max(DAILY_OFFSET_MAX).step(1)
-        .description('每日推送日期偏移，负数往前')
-        .default(0),
       updateLookaheadMinutes: Schema.number()
         .min(1).max(MAX_UPDATE_LOOKAHEAD_MINUTES).step(1)
-        .description('开播提醒提前分钟数')
+        .description('开播前多少分钟开始提醒')
         .default(30),
       updatePollMinutes: Schema.number()
         .min(1).step(1)
-        .description('开播提醒检查间隔')
+        .description('订阅提醒检查间隔（分钟），建议不超过提前时间')
         .default(10),
     }),
-  }).description('时间'),
+  }).description('推送时间'),
 
   Schema.object({
     range: Schema.object({
@@ -198,14 +207,14 @@ export const Config: Schema<Config> = Schema.intersect([
         .default(0),
       maxItems: Schema.number()
         .min(0).step(1)
-        .description('单个番组表作品上限，0 不限')
+        .description('每张番剧表的作品上限，0 不限')
         .default(0),
       longRunningThreshold: Schema.number()
         .min(0).step(1)
-        .description('更新表过滤话数阈值，0 关闭')
+        .description('过滤达到指定话数的番剧，0 不过滤')
         .default(0),
     }),
-  }).description('范围'),
+  }).description('订阅与筛选'),
 
   Schema.object({
     output: Schema.object({
@@ -213,13 +222,13 @@ export const Config: Schema<Config> = Schema.intersect([
         Schema.const('image').description('图片'),
         Schema.const('text').description('文本'),
       ])
-        .description('番组表与详情的输出形态')
+        .description('番剧表和详情的发送格式')
         .default('image'),
       layout: Schema.union([
         Schema.const('table').description('时间表'),
         Schema.const('list').description('卡片列表'),
       ])
-        .description('番组表图片排版')
+        .description('番剧表图片布局')
         .default('table'),
 
       showCover: Schema.boolean().description('图片中显示封面').default(true),
@@ -232,10 +241,10 @@ export const Config: Schema<Config> = Schema.intersect([
 
       infoKeywordLimit: Schema.number()
         .min(0).step(1)
-        .description('关键词详情最多显示几部，0 不限')
+        .description('按关键词查详情时的作品上限，0 不限')
         .default(20),
     }),
-  }).description('输出'),
+  }).description('消息输出'),
 
   Schema.object({
     render: Schema.object({
@@ -244,7 +253,7 @@ export const Config: Schema<Config> = Schema.intersect([
         .default(DEFAULT_FONT_FAMILY),
       coverMaxEdge: Schema.number()
         .min(COVER_MAX_EDGE_MIN).max(COVER_MAX_EDGE_MAX).step(1)
-        .description('封面解码边长（像素）')
+        .description('封面最长边（像素），调大后占用更多内存')
         .default(COVER_MAX_EDGE_DEFAULT),
       coverLimit: Schema.number()
         .min(0).step(1)
@@ -252,7 +261,7 @@ export const Config: Schema<Config> = Schema.intersect([
         .default(0),
       coverConcurrency: Schema.number()
         .min(1).max(MAX_COVER_CONCURRENCY).step(1)
-        .description('封面下载并发数')
+        .description('同时下载的封面数量')
         .default(COVER_CONCURRENCY),
       coverCacheDays: Schema.number()
         .min(0).step(1)
@@ -261,20 +270,20 @@ export const Config: Schema<Config> = Schema.intersect([
       jpegQuality: Schema.number()
         .min(1).max(100).step(1)
         .role('slider')
-        .description('JPEG 编码质量（1–100）')
+        .description('JPEG 质量（1–100），调低可减小图片体积')
         .default(DEFAULT_JPEG_QUALITY),
       supersample: Schema.number()
         .min(1).max(MAX_SUPERSAMPLE).step(0.01)
         .role('slider')
-        .description('超采样倍数（1–5）')
+        .description('超采样倍数（1–5），调高可改善文字清晰度，增加内存占用')
         .default(DEFAULT_SUPERSAMPLE),
     }),
-  }).description('图片'),
+  }).description('图片设置'),
 
   Schema.object({
     localize: Schema.object({
       enabled: Schema.boolean()
-        .description('开启后使用中文标题与评分')
+        .description('获取中文标题和评分')
         .default(true),
       titleStyle: Schema.union([
         Schema.const('localized').description('仅中文'),
@@ -294,10 +303,10 @@ export const Config: Schema<Config> = Schema.intersect([
         .default(DEFAULT_SCORE_TTL_HOURS),
       airingTtlHours: Schema.number()
         .min(1).step(1)
-        .description('播出状态缓存（小时）')
+        .description('AniList 排期和状态缓存时长（小时）')
         .default(6),
     }),
-  }).description('本地化'),
+  }).description('标题与数据缓存'),
 
   Schema.object({
     advanced: Schema.object({
@@ -307,17 +316,17 @@ export const Config: Schema<Config> = Schema.intersect([
         .default(LOCALIZE_TIMEOUT_SECONDS),
       retries: Schema.number()
         .min(0).max(MAX_RETRIES).step(1)
-        .description('请求失败重试次数')
+        .description('请求失败后的重试次数，0 不重试')
         .default(2),
       debug: Schema.boolean()
-        .description('开启后输出调试日志')
+        .description('记录指令执行、图片耗时和推送详情，排查后建议关闭')
         .default(false),
       dataRefreshHours: Schema.number()
         .min(0).max(MAX_DATA_REFRESH_HOURS).step(1)
-        .description('数据刷新间隔（小时，0 关闭）')
+        .description('bangumi-data 刷新间隔（小时），0 关闭自动刷新')
         .default(DEFAULT_DATA_REFRESH_HOURS),
     }),
-  }).description('高级'),
+  }).description('高级设置'),
 ])
 
 /**
@@ -419,6 +428,9 @@ export function normalizeConfig(config: Config): Config {
       nightEnabled: bool(config.push?.nightEnabled, true),
       weeklyEnabled: bool(config.push?.weeklyEnabled, true),
       seasonEnabled: bool(config.push?.seasonEnabled, true),
+      mode: config.push?.mode === 'subscribed' ? 'subscribed' : 'all',
+      changeReminderEnabled: bool(config.push?.changeReminderEnabled, false),
+      delayMinutes: int(config.push?.delayMinutes, 60, 1),
       updateReminderEnabled: bool(config.push?.updateReminderEnabled, true),
     },
     schedule: {

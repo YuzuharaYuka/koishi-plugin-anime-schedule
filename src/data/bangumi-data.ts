@@ -35,6 +35,8 @@ export interface IndexEntry {
   type: string
   /** 开播日期（`begin`），不一定等于首次播出时刻 */
   beginMs: number | null
+  /** 原始字段只有日期，不能把解析时补出的零点当成首播时刻。 */
+  beginDateOnly?: string
   /** 首次播出时刻（UTC 毫秒）；null 表示没有可用的周期规则 */
   broadcastMs: number | null
   /** 周期天数；`broadcastMs` 为 null 时也是 null */
@@ -298,7 +300,7 @@ export class BangumiDataIndex {
 
     scored.sort((a, b) => b.score - a.score || (a.entry.beginMs ?? 0) - (b.entry.beginMs ?? 0))
     const limited = limit > 0 ? scored.slice(0, limit) : scored
-    this.logger.debug('[index] 检索「%s」命中 %d 条，返回 %d 条', keyword, scored.length, limited.length)
+    this.logger.debug('[index] 检索命中 %d 条，返回 %d 条', scored.length, limited.length)
     return limited.map((item) => item.entry)
   }
 
@@ -374,6 +376,7 @@ export class BangumiDataIndex {
         officialSite: item.officialSite ?? '',
         type: item.type ?? '',
         beginMs: normalizedBegin,
+        beginDateOnly: item.begin && /^\d{4}-\d{2}-\d{2}$/.test(item.begin) ? item.begin : undefined,
         broadcastMs,
         periodDays: schedule.periodDays,
         broadcastSource: schedule.source,

@@ -5,6 +5,7 @@
  * 集数走 `episodeUnit`（`第 53 话`）；一次性放送不显示集数；条目之间空一行。
  * 季表首行换成完整日期，且不再套 `【10/11周日】` 分组标题——日期已在首行，套了还会与条目日期对不上。
  */
+import { airingLabel, nextLine } from './countdown'
 import { h } from 'koishi'
 import { DIGEST_LABELS, getMessages } from '../constants'
 import type { Config } from '../config'
@@ -21,6 +22,8 @@ export function renderInfoText(info: SubjectInfo, config: Config): string {
   const status = info.status === 'airing' ? messages.infoAiring
     : info.status === 'finished' ? messages.infoFinished
     : info.status === 'upcoming' ? messages.infoUpcoming
+    : info.status === 'hiatus' ? messages.infoHiatus
+    : info.status === 'cancelled' ? messages.infoCancelled
     : messages.infoUnknown
 
   const lines: string[] = [info.name]
@@ -32,7 +35,7 @@ export function renderInfoText(info: SubjectInfo, config: Config): string {
 
   if (info.score !== null) {
     const votes = info.ratingTotal !== null ? `  ${info.ratingTotal} ${messages.infoVotes}` : ''
-    lines.push(`★ ${info.score}${votes}`)
+    lines.push(`${messages.scoreLabel} ${info.score}${votes}`)
   } else {
     lines.push(messages.infoNoScore)
   }
@@ -41,12 +44,12 @@ export function renderInfoText(info: SubjectInfo, config: Config): string {
     const aired = info.airedEpisodes !== null ? `${info.airedEpisodes}/${info.totalEpisodes}` : `${info.totalEpisodes}`
     lines.push(`${messages.infoProgress}: ${aired} ${messages.infoEpisodes}`)
   }
-  if (info.nextEpisode) {
-    lines.push(`${messages.infoNext}: ${info.nextEpisode.label} ${messages.episodeUnit(info.nextEpisode.episode)}`)
-  }
+  const next = nextLine(info, messages)
+  if (next) lines.push(next)
   if (info.tags.length) lines.push(info.tags.join(' · '))
   if (info.summary) lines.push('', info.summary)
   if (info.bgmId !== null) lines.push('', `ID:${info.bgmId}`)
+  lines.push(messages.infoSource)
 
   return lines.join('\n')
 }
@@ -63,7 +66,7 @@ export function renderSearchText(items: DigestItem[], keyword: string, config: C
     const meta = [
       when,
       item.type ? item.type.toUpperCase() : '',
-      item.score ? `★ ${item.score}` : '',
+      item.score ? `${messages.scoreLabel} ${item.score}` : '',
       // 索引里给了结束日期且已经过去 → 已完结；没有结束日期的是长期番或在播
       item.endMs !== null && item.endMs < now ? messages.infoFinished : '',
     ].filter(Boolean).join(' · ')
@@ -85,12 +88,12 @@ function formatItem(item: DigestItem, season: boolean, config: Config): string {
   const messages = getMessages(config.locale)
   const episode = item.recurring && item.episodeCount > 0 ? messages.episodeUnit(item.episodeCount) : ''
   // 季表首行给完整日期（读者最先想知道「什么时候开播」）；其余表按天分组，日期已在分组标题上，只留时刻
-  const lead = season ? (item.airLabel || item.time) : item.time
+  const lead = airingLabel(item, messages, season ? (item.airLabel || item.time) : item.time)
   const lines = [episode ? `${lead} ${episode}` : lead, `  ${truncate(titleOf(item), TITLE_MAX)}`]
 
   const parts: string[] = []
   if (item.bgmId !== null) parts.push(`ID:${item.bgmId}`)
-  if (item.score) parts.push(`评分 ${item.score}`)
+  if (item.score) parts.push(`${messages.scoreLabel} ${item.score}`)
   if (item.subscribed) parts.push(messages.subscribedBadge)
   if (parts.length) lines.push(`  ${parts.join('  ')}`)
 
